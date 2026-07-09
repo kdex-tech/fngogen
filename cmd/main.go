@@ -17,12 +17,27 @@ func main() {
 	}
 }
 
-// run is the fngogen command. With --prepare it rewrites the spec for ogen
-// (core.PrepareSpecFile with the Go backend's golang.MarkEventStreams step)
-// and exits. Otherwise it reads ogen's generated
-// server (golang.ReadServer), builds the language-neutral function model
-// from the spec (core.Build), and renders it as Go (golang.Render).
+// run is the fngogen command. The `local` and `build-spec` subcommands run
+// codegen on a developer's machine (kdex-tech/fngogen#2). Anything else, such
+// as entry-point.sh's bare `fngogen --spec ...`, is the template step,
+// runTemplates.
 func run(args []string) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "local":
+			return runLocal(args[1:])
+		case "build-spec":
+			return runBuildSpec(args[1:])
+		}
+	}
+	return runTemplates(args)
+}
+
+// runTemplates is the template step entry-point.sh runs. With --prepare it
+// rewrites the spec for ogen (core.PrepareSpecFile with the Go backend's
+// golang.MarkEventStreams step) and exits. Otherwise it renders the function
+// from ogen's generated server and the spec (generateTemplates).
+func runTemplates(args []string) error {
 	flags := flag.NewFlagSet("app", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	targetPtr := flags.String("target", "cmd", "the target directory to generate the code")
@@ -46,13 +61,21 @@ func run(args []string) error {
 		return core.PrepareSpecFile(*specPtr, golang.MarkEventStreams)
 	}
 
-	server, err := golang.ReadServer("api/oas_server_gen.go")
+	return generateTemplates("api/oas_server_gen.go", *specPtr, *targetPtr, *apiImportPtr)
+}
+
+// generateTemplates reads ogen's generated server at serverGenPath
+// (golang.ReadServer), builds the language-neutral function model from the
+// prepared spec at specPath (core.Build), and renders it as Go into targetDir
+// (golang.Render). Shared by runTemplates and `fngogen local`.
+func generateTemplates(serverGenPath, specPath, targetDir, apiImport string) error {
+	server, err := golang.ReadServer(serverGenPath)
 	if err != nil {
 		return err
 	}
 
 	// read the openapi spec for its security requirements and bindings
-	spec, err := core.ReadSpec(*specPtr)
+	spec, err := core.ReadSpec(specPath)
 	if err != nil {
 		return err
 	}
@@ -65,5 +88,5 @@ func run(args []string) error {
 		return err
 	}
 
-	return golang.Render(server, fn, golang.Options{Target: *targetPtr, APIImport: *apiImportPtr})
+	return golang.Render(server, fn, golang.Options{Target: targetDir, APIImport: apiImport})
 }
