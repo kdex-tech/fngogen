@@ -49,6 +49,19 @@
   },
   "openapi": "3.0.0",
   "paths": {
+    "/v1/health": {
+      "get": {
+        "description": "GET /v1/health",
+        "operationId": "gen-v1-health-get",
+        "responses": {
+          "204": {
+            "description": "No content"
+          }
+        },
+        "security": [],
+        "summary": "gen-v1-health-get"
+      }
+    },
     "/v1/users/{id}": {
       "put": {
         "description": "PUT /v1/users/{id}",

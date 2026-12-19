@@ -1865,6 +1865,7 @@ func TestBearerAlternatives(t *testing.T) {
 func TestGenerate_OptionalAuth(t *testing.T) {
 	generateFixture(t, "t27", "../../test-fixtures/openapi-spec-optional-auth.json")
 	writeJWTProbeHelpers(t)
+	require.NoError(t, os.WriteFile("cmd/optional_auth_server_test.go", []byte(optionalAuthServer), 0644))
 
 	t.Run("falls through", func(t *testing.T) {
 		runProbe(t, "optional_auth", optionalAuthProbe)
@@ -1872,7 +1873,173 @@ func TestGenerate_OptionalAuth(t *testing.T) {
 	t.Run("skip keeps claims out of context", func(t *testing.T) {
 		runProbe(t, "skip_claims", skipKeepsClaimsProbe)
 	})
+	// kdex-tech/fngogen#21 must not turn optional auth into a refusal: on an
+	// operation that declares {}, a valid token lacking the permission falls
+	// through to anonymous (no claims), never 403; without {}, it is 403.
+	t.Run("under-entitled token falls through, not 403", func(t *testing.T) {
+		runProbe(t, "optional_auth_status", optionalAuthStatusProbe)
+	})
+	// kdex-tech/fngogen#28 must not open optional auth either: while the JWKS
+	// hasn't loaded, a request with no token is served on {} and security: []
+	// operations, but one carrying a token to a secured operation is 503,
+	// never verify-skipped or downgraded to anonymous.
+	t.Run("JWKS unavailable", func(t *testing.T) {
+		runProbe(t, "optional_auth_no_jwks", optionalAuthNoJWKSProbe)
+	})
 }
+
+// optionalAuthServer is shared by the optional-auth probes: the generated
+// security, error handler and request binding around a handler whose
+// GenV1UsersIDPut answers 500 with "claims=<whether the context carries the
+// token's claims>". The fixture's operations: PUT /v1/users/{id} is
+// [{}, {bearer:[a]}], PUT /v1/roles/{key} has no {}, GET /v1/health is
+// security: [].
+const optionalAuthServer = `package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/golang-jwt/jwt/v5"
+
+	"function/api"
+)
+
+type claimsReporter struct{ *defaultHandler }
+
+func (claimsReporter) GenV1UsersIDPut(ctx context.Context, _ api.OptUser, _ api.GenV1UsersIDPutParams) (*api.User, error) {
+	_, has := ctx.Value(UserContextKey).(jwt.MapClaims)
+	return nil, fmt.Errorf("claims=%v", has)
+}
+
+func startClaimsReporter(t *testing.T) string {
+	t.Helper()
+	srv, err := api.NewServer(claimsReporter{&defaultHandler{}}, NewSecurity(), serverOptions()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(bindRequestPlaceholders(srv))
+	t.Cleanup(ts.Close)
+	return ts.URL
+}
+
+// call sends method path with token (none when empty) and returns the status
+// and body.
+func call(t *testing.T, method, url, token string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}
+`
+
+const optionalAuthStatusProbe = `package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestOptionalAuthStatus(t *testing.T) {
+	priv := startTestJWKS(t)
+	base := startClaimsReporter(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, method, path, token string
+		status                    int
+		body                      string
+	}{
+		{"{}: no token", "PUT", "/v1/users/u1", "", http.StatusInternalServerError, "claims=false"},
+		{"{}: token lacking a", "PUT", "/v1/users/u1", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"x"}, "exp": exp}), http.StatusInternalServerError, "claims=false"},
+		{"{}: token with no entitlements claim", "PUT", "/v1/users/u1", mintTestJWT(t, priv, jwt.MapClaims{"exp": exp}), http.StatusInternalServerError, "claims=false"},
+		{"{}: token holding a", "PUT", "/v1/users/u1", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"a"}, "exp": exp}), http.StatusInternalServerError, "claims=true"},
+		{"{}: bad signature", "PUT", "/v1/users/u1", mintTestJWT(t, other, jwt.MapClaims{"entitlements": []string{"a"}, "exp": exp}), http.StatusUnauthorized, ""},
+		{"{}: expired", "PUT", "/v1/users/u1", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"a"}, "exp": time.Now().Add(-time.Hour).Unix()}), http.StatusUnauthorized, ""},
+		{"no {}: token lacking the permission", "PUT", "/v1/roles/analysts", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"x"}, "exp": exp}), http.StatusForbidden, ""},
+		{"no {}: no token", "PUT", "/v1/roles/analysts", "", http.StatusUnauthorized, ""},
+	} {
+		status, body := call(t, tc.method, base+tc.path, tc.token)
+		if status != tc.status || !strings.Contains(body, tc.body) {
+			t.Errorf("%s: status %d body %s, want %d with %q", tc.name, status, body, tc.status, tc.body)
+		}
+	}
+}
+`
+
+const optionalAuthNoJWKSProbe = `package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestOptionalAuthNoJWKS(t *testing.T) {
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "host starting", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(down.Close)
+	t.Setenv("AUDIENCE", "https://fn.example.test")
+	t.Setenv("ISSUER", "https://host.example.test")
+	t.Setenv("JWKS_URL", down.URL)
+	base := startClaimsReporter(t)
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"a"}, "exp": time.Now().Add(time.Hour).Unix()})
+	for _, tc := range []struct {
+		name, method, path, token string
+		status                    int
+		body                      string
+	}{
+		{"{}: no token is served", "PUT", "/v1/users/u1", "", http.StatusInternalServerError, "claims=false"},
+		{"security []: no token is served", "GET", "/v1/health", "", http.StatusInternalServerError, "not implemented"},
+		{"{}: a token is 503, not anonymous", "PUT", "/v1/users/u1", token, http.StatusServiceUnavailable, ""},
+		{"no {}: a token is 503", "PUT", "/v1/roles/analysts", token, http.StatusServiceUnavailable, ""},
+		{"no {}: no token is 401", "PUT", "/v1/roles/analysts", "", http.StatusUnauthorized, ""},
+	} {
+		status, body := call(t, tc.method, base+tc.path, tc.token)
+		if status != tc.status || !strings.Contains(body, tc.body) {
+			t.Errorf("%s: status %d body %s, want %d with %q", tc.name, status, body, tc.status, tc.body)
+		}
+	}
+}
+`
 
 const optionalAuthProbe = `package main
 
