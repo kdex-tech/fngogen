@@ -313,12 +313,13 @@ func getJWKS(jwksURL string) (*keyfunc.JWKS, error) {
 // signatures only. The host signs with RS256 or ES256.
 var asymmetricAlgs = []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
 
-// pinJWKS reads the host's JWKS for keyfunc, keeping only public keys and
-// giving each one alg: the alg it declares, or the one its type implies (RS256
-// for RSA, ES256/ES384/ES512 for EC P-256/P-384/P-521, EdDSA for Ed25519). A
-// key whose alg is not asymmetric or does not fit its type -- a symmetric
-// (oct) key above all, which would verify an HMAC -- is dropped. keyfunc
-// then refuses a token whose alg is not its key's. See kdex-tech/fngogen#23.
+// pinJWKS reads the host's JWKS for keyfunc, keeping only public signing keys
+// and giving each one alg: the alg it declares, or the one its type implies
+// (RS256 for RSA, ES256/ES384/ES512 for EC P-256/P-384/P-521, EdDSA for
+// Ed25519). A key whose alg is not asymmetric or does not fit its type -- a
+// symmetric (oct) key above all, which would verify an HMAC -- is dropped.
+// keyfunc then refuses a token whose alg is not its key's. See
+// kdex-tech/fngogen#23. A set left with no key is an error.
 func pinJWKS(ctx context.Context, resp *http.Response) (json.RawMessage, error) {
 	raw, err := keyfunc.ResponseExtractorStatusOK(ctx, resp)
 	if err != nil {
@@ -335,6 +336,13 @@ func pinJWKS(ctx context.Context, resp *http.Response) (json.RawMessage, error) 
 		kty, _ := key["kty"].(string)
 		crv, _ := key["crv"].(string)
 		alg, _ := key["alg"].(string)
+		// keyfunc refuses a token whose key's use is neither sig nor
+		// omitted; dropping such a key here lets an all-encryption set
+		// count as unusable.
+		if use, _ := key["use"].(string); use != "" && use != "sig" {
+			log.Printf("JWKS: ignoring key %q: use %q is not sig", fmt.Sprint(key["kid"]), use)
+			continue
+		}
 		if alg == "" {
 			alg = impliedAlg(kty, crv)
 		}
@@ -345,7 +353,20 @@ func pinJWKS(ctx context.Context, resp *http.Response) (json.RawMessage, error) 
 		key["alg"] = alg
 		kept = append(kept, key)
 	}
-	return json.Marshal(map[string]any{"keys": kept})
+	pinned, err := json.Marshal(map[string]any{"keys": kept})
+	if err != nil {
+		return nil, err
+	}
+	// A set with no usable key is a failed fetch, never a key set: keyfunc
+	// keeps the keys it has on a refresh, and the first load keeps failing
+	// into 503 and the background retry. Replacing the keys with nothing
+	// would refuse every valid token with 401 until the next refresh. keyfunc
+	// itself silently skips a key it cannot parse, so count what it parses.
+	// See kdex-tech/fngogen#23 and #28.
+	if parsed, err := keyfunc.NewJSON(pinned); err != nil || parsed.Len() == 0 {
+		return nil, errors.New("the JWKS has no usable public signing key")
+	}
+	return pinned, nil
 }
 
 // impliedAlg is the alg a JWK of type kty (and curve crv) verifies when it
