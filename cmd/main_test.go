@@ -207,8 +207,10 @@ func TestGenerate_SecurityExposesServerOptionsSeam(t *testing.T) {
 	}
 	assert.Contains(t, string(mainSrc), "NewSecurity(), serverOptions()...)",
 		"generated main.go must thread serverOptions() into NewServer alongside NewSecurity()")
-	assert.Contains(t, string(mainSrc), "api.WithErrorHandler(SecurityErrorHandler)}, ServerOptions()...)",
-		"serverOptions() must append the author's ServerOptions() after the generated ones")
+	assert.Contains(t, string(mainSrc), "append([]api.ServerOption{}, ServerOptions()...)",
+		"serverOptions() must start from the author's ServerOptions()")
+	assert.Contains(t, string(mainSrc), "append(opts, api.WithErrorHandler(SecurityErrorHandler))",
+		"serverOptions() must apply the generated error handler last, so it wins")
 
 	customSrc, err := os.ReadFile("cmd/custom.go")
 	if !assert.NoError(t, err) {
@@ -1552,6 +1554,167 @@ func TestEmptyJWKS(t *testing.T) {
 }
 `
 	runProbe(t, "empty_jwks", probe)
+}
+
+// composedErrorCustom is an author's custom.go that sets NonSecurityErrorHandler
+// and also passes its own api.WithErrorHandler through ServerOptions,
+// delegating to ogen's default handler as such a handler typically does. See
+// TestGenerate_SecurityErrorHandlerComposes.
+const composedErrorCustom = `package main
+
+import (
+	"context"
+	"net/http"
+
+	"function/api"
+
+	"github.com/ogen-go/ogen/ogenerrors"
+)
+
+func NewHandler() api.Handler { return &defaultHandler{} }
+
+// An author's api.WithErrorHandler, which fngogen 0.8.0 refuses to generate
+// over: the generated handler, applied last, replaces it.
+func ServerOptions() []api.ServerOption {
+	return []api.ServerOption{api.WithErrorHandler(func(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
+		w.Header().Set("X-Author-Handler", "options")
+		ogenerrors.DefaultErrorHandler(ctx, w, r, err)
+	})}
+}
+
+func init() {
+	NonSecurityErrorHandler = func(_ context.Context, w http.ResponseWriter, _ *http.Request, err error) {
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = w.Write([]byte("author: " + err.Error()))
+	}
+}
+`
+
+// TestGenerate_SecurityErrorHandlerComposes is kdex-tech/fngogen#21, #23 and
+// #28: an author's error handler must not take the security answers over. A
+// forbidden request stays 403, a JWKS outage 503 with Retry-After, and an
+// invalid token's 401 body generic, whatever the author's ServerOptions pass.
+func TestGenerate_SecurityErrorHandlerComposes(t *testing.T) {
+	generateFixture(t, "openapi-spec-bearer.json")
+	require.NoError(t, os.WriteFile("cmd/custom.go", []byte(composedErrorCustom), 0644))
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+
+	"function/api"
+)
+
+func TestComposedErrorHandler(t *testing.T) {
+	priv := startTestJWKS(t)
+	serve := func() string {
+		srv, err := api.NewServer(NewHandler(), NewSecurity(), serverOptions()...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(bindRequestPlaceholders(srv))
+		t.Cleanup(ts.Close)
+		return ts.URL
+	}
+	do := func(base, token, body string) (*http.Response, string) {
+		req, err := http.NewRequest("PUT", base+"/v1/users/u1", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+	exp := time.Now().Add(time.Hour).Unix()
+	base := serve()
+
+	if resp, body := do(base, mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo"}, "exp": exp}), ""); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("forbidden: status %d (%s), want 403", resp.StatusCode, body)
+	}
+	resp, body := do(base, mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(-time.Hour).Unix()}), "")
+	if resp.StatusCode != http.StatusUnauthorized || body != ` + "`" + `{"error_message":"unauthorized"}` + "`" + ` {
+		t.Errorf("expired: status %d body %s, want 401 with a generic body", resp.StatusCode, body)
+	}
+	resp, body = do(base, mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": exp}), "{not json")
+	if resp.StatusCode != http.StatusTeapot || !strings.HasPrefix(body, "author: ") {
+		t.Errorf("undecodable body: status %d body %s, want NonSecurityErrorHandler's 418", resp.StatusCode, body)
+	}
+
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "host starting", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(down.Close)
+	jwksURL := os.Getenv("JWKS_URL")
+	t.Setenv("JWKS_URL", down.URL)
+	downBase := serve()
+	t.Setenv("JWKS_URL", jwksURL)
+	resp, body = do(downBase, mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": exp}), "")
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Errorf("JWKS down: status %d, Retry-After %q (%s), want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"), body)
+	}
+}
+`
+	runProbe(t, "composed_error_handler", probe)
+}
+
+// TestRun_RefusesAnAuthorErrorHandlerOption: since the generated
+// SecurityErrorHandler is applied after ServerOptions(), an author's
+// api.WithErrorHandler there would silently stop being called. fngogen fails
+// the generation instead, naming the file and NonSecurityErrorHandler. A
+// custom.go that sets NonSecurityErrorHandler generates. See
+// kdex-tech/fngogen#21.
+func TestRun_RefusesAnAuthorErrorHandlerOption(t *testing.T) {
+	generateFixture(t, "openapi-spec-bearer.json")
+
+	require.NoError(t, os.WriteFile("cmd/custom.go", []byte(composedErrorCustom), 0644))
+	err := run([]string{"--spec", "openapi-spec.json"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "custom.go")
+	assert.Contains(t, err.Error(), "WithErrorHandler")
+	assert.Contains(t, err.Error(), "NonSecurityErrorHandler")
+
+	const hooked = `package main
+
+import (
+	"context"
+	"net/http"
+
+	"function/api"
+)
+
+func NewHandler() api.Handler { return &defaultHandler{} }
+
+func ServerOptions() []api.ServerOption { return nil }
+
+func init() {
+	NonSecurityErrorHandler = func(_ context.Context, w http.ResponseWriter, _ *http.Request, _ error) {
+		w.WriteHeader(http.StatusTeapot)
+	}
+}
+`
+	require.NoError(t, os.WriteFile("cmd/custom.go", []byte(hooked), 0644))
+	require.NoError(t, run([]string{"--spec", "openapi-spec.json"}))
+	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); !assert.NoError(t, err, string(out)) {
+		return
+	}
 }
 
 // TestGenerate_BearerClockSkew is kdex-tech/fngogen#29: exp and nbf are

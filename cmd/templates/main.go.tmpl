@@ -117,21 +117,32 @@ func envSeconds(name string, defSeconds, maxSeconds int) time.Duration {
 }
 
 {{if .Security}}
-// serverOptions is the generated server options, then the author's
-// ServerOptions(): SecurityErrorHandler comes first, so an author's
-// api.WithErrorHandler replaces it. Such a handler should pass the errors it
-// doesn't handle itself to SecurityErrorHandler.
+// serverOptions is the author's ServerOptions(), then the generated
+// api.WithErrorHandler(SecurityErrorHandler). ogen keeps the last error
+// handler, so the generated one always answers security errors: an
+// api.WithErrorHandler in ServerOptions() is replaced, and fngogen refuses to
+// generate over a custom.go that passes one. An author's handler for every
+// other error goes in NonSecurityErrorHandler. See kdex-tech/fngogen#21, #23
+// and #28.
 func serverOptions() []api.ServerOption {
-	return append([]api.ServerOption{api.WithErrorHandler(SecurityErrorHandler)}, ServerOptions()...)
+	opts := append([]api.ServerOption{}, ServerOptions()...)
+	return append(opts, api.WithErrorHandler(SecurityErrorHandler))
 }
 
-// SecurityErrorHandler answers 403 when a valid token satisfied none of the
-// operation's security alternatives -- authenticated, not permitted -- and 503
-// with Retry-After while the host's JWKS hasn't loaded, so no token can be
-// verified. It leaves every other error to ogen's default handler, which
-// answers 401 for a missing or invalid token. The host's denial contract
-// tells 401 from 403, and clients answer a 401 by re-authenticating. See
-// kdex-tech/fngogen#21 and #28.
+// NonSecurityErrorHandler, when set, answers every error SecurityErrorHandler
+// leaves alone -- a request that fails to decode, an operation that returns
+// an error -- in place of ogen's default handler. Set it from custom.go, in
+// an init function or in ServerOptions; it is never asked about a security
+// error.
+var NonSecurityErrorHandler ogenerrors.ErrorHandler
+
+// SecurityErrorHandler answers every security error: 403 when a valid token
+// satisfied none of the operation's security alternatives -- authenticated,
+// not permitted --, 503 with Retry-After while the host's JWKS hasn't loaded,
+// so no token can be verified, and a generic 401 for a missing or invalid
+// token. The host's denial contract tells 401 from 403, and clients answer a
+// 401 by re-authenticating. Any other error goes to NonSecurityErrorHandler,
+// else to ogen's default handler. See kdex-tech/fngogen#21 and #28.
 func SecurityErrorHandler(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, errVerifierUnavailable) {
 		w.Header().Set("Retry-After", verifierRetryAfter)
@@ -152,6 +163,10 @@ func SecurityErrorHandler(ctx context.Context, w http.ResponseWriter, r *http.Re
 			log.Printf("security: %s: %v", secErr.OperationName(), secErr.Err)
 		}
 		writeErrorMessage(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if NonSecurityErrorHandler != nil {
+		NonSecurityErrorHandler(ctx, w, r, err)
 		return
 	}
 	ogenerrors.DefaultErrorHandler(ctx, w, r, err)

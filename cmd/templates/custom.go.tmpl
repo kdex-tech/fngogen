@@ -25,6 +25,19 @@ func NewHandler() api.Handler {
 // an internal operation whose raw body/headers the per-operation SecurityHandler
 // cannot see. main.go threads these into api.NewServer. This file is NOT
 // overwritten on regeneration, so options added here survive. Return nil for none.
+//
+// Do not pass api.WithErrorHandler here: main.go applies its own
+// SecurityErrorHandler after these options, so the security answers (401,
+// 403, 503 with Retry-After) are always the generated ones, and fngogen
+// refuses to generate over a file that calls WithErrorHandler. To handle
+// every other error -- a request that fails to decode, an operation that
+// returns an error -- set NonSecurityErrorHandler instead, for example:
+//
+//	func init() {
+//		NonSecurityErrorHandler = func(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
+//			ogenerrors.DefaultErrorHandler(ctx, w, r, err)
+//		}
+//	}
 func ServerOptions() []api.ServerOption {
 	return nil
 }

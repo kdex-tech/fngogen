@@ -182,6 +182,11 @@ func run(args []string) error {
 			return err
 		}
 	}
+	if templateData.Security {
+		if err := refuseAuthorErrorHandler(*targetPtr); err != nil {
+			return err
+		}
+	}
 
 	if err := generateSourceFile(mainTemplate, templateData, *targetPtr, "main.go", true); err != nil {
 		return err
