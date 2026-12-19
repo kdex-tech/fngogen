@@ -27,6 +27,27 @@ func reqSpec(t *testing.T, top, opSec string) map[string]any {
 	return mustDoc(t, s+`}`)
 }
 
+// TestPlaceholderRoutes: only a route one of whose requirement strings can
+// hold a {placeholder} needs its request bound; every other route's
+// requirements bind to themselves. A "{" anywhere counts, so the set is a
+// superset of the routes the entitlements library would bind.
+func TestPlaceholderRoutes(t *testing.T) {
+	got := placeholderRoutes(map[string][][]string{
+		"GET /a":     {{"stores:{id}:read"}},
+		"GET /b":     {{"x"}, {"tenants:{tid}/stores::read"}},
+		"GET /c":     {{"stores:s1:read"}, {"y"}},
+		"GET /d":     {{}},
+		"PUT /e/{x}": {{"stores::write"}},
+	})
+	want := []string{"GET /a", "GET /b"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("placeholderRoutes = %v, want %v", got, want)
+	}
+	if got := placeholderRoutes(nil); len(got) != 0 {
+		t.Errorf("placeholderRoutes(nil) = %v, want none", got)
+	}
+}
+
 func TestOperationRequirements_KeepsAlternativesSeparate(t *testing.T) {
 	got := mustReqs(t, reqSpec(t, "", `"security":[{"bearer":["a"]},{"bearer":["b","c"]}]`))
 	want := map[string][][]string{"PUT /v1/x/{id}": {{"a"}, {"b", "c"}}}

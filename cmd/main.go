@@ -65,6 +65,9 @@ type TemplateData struct {
 	// keyed "METHOD /path", which the generated HandleBearer authorizes
 	// from. See operationRequirements and kdex-tech/fngogen#18.
 	OperationRequirements map[string][][]string
+	// PlaceholderRoutes are the routes of OperationRequirements whose
+	// requests bindRequestPlaceholders binds. See placeholderRoutes.
+	PlaceholderRoutes []string
 	// Raw is true when ogen generated a RawHandler: operations whose
 	// response is marked x-ogen-raw-response (every text/event-stream
 	// response, see prepareSpec) are served by it with the
@@ -177,6 +180,7 @@ func run(args []string) error {
 		EntitlementBindings:   bindings,
 		Methods:               methods,
 		OperationRequirements: requirements,
+		PlaceholderRoutes:     placeholderRoutes(requirements),
 		Raw:                   len(rawMethods) > 0,
 		RawMethods:            rawMethods,
 		Security:              len(requirements) > 0,

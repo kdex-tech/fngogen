@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"io"
 	"math/rand"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -708,6 +709,10 @@ type routeKeyContextKey struct{}
 // rather than letting a held wildcard match the unbound literal.
 // See kdex-tech/fngogen#15.
 //
+// Only a route with an operationRequirements entry gets any of this: on every
+// other route no security handler runs. Of those, only the routes in
+// placeholderRoutes are bound; the rest have no placeholder to bind.
+//
 // WORKAROUND for ogen, which runs at @latest (v1.24.0, the newest release as
 // of 2026-10-07): the generated SecurityHandler is called as
 // (ctx, operationName, token) BEFORE parameters are decoded (handlers.tmpl:
@@ -718,23 +723,44 @@ type routeKeyContextKey struct{}
 // security handler yet. Delete this wrapper once ogen passes either one to it.
 func bindRequestPlaceholders(srv *api.Server) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if route, ok := srv.FindPath(r.Method, r.URL); ok {
-			b := requestBinding(r, route)
-			ctx := context.WithValue(r.Context(), bindingContextKey{}, b)
-			ctx = context.WithValue(ctx, routeKeyContextKey{}, r.Method+" "+route.PathPattern())
-			outcome := &authOutcome{}
-			ctx = context.WithValue(ctx, authOutcomeContextKey{}, outcome)
-			ctx = verifiedTokenContext{Context: ctx, outcome: outcome}
-			{{- if .NewErrorType}}
-			// See securityErrorsFirst.
-			sw := &securityWriter{ResponseWriter: w}
-			ctx = context.WithValue(ctx, securityWriterContextKey{}, sw)
-			w = sw
-			{{- end}}
-			r = r.WithContext(ctx)
+		route, ok := srv.FindPath(r.Method, r.URL)
+		if !ok {
+			srv.ServeHTTP(w, r)
+			return
 		}
-		srv.ServeHTTP(w, r)
+		key := r.Method + " " + route.PathPattern()
+		// A route with no operationRequirements entry verifies no token: it
+		// declares no security, or only {}. Nothing below would be read.
+		if _, secured := operationRequirements[key]; !secured {
+			srv.ServeHTTP(w, r)
+			return
+		}
+		ctx := r.Context()
+		if _, binds := placeholderRoutes[key]; binds {
+			ctx = context.WithValue(ctx, bindingContextKey{}, requestBinding(r, route))
+		}
+		ctx = context.WithValue(ctx, routeKeyContextKey{}, key)
+		outcome := &authOutcome{}
+		ctx = context.WithValue(ctx, authOutcomeContextKey{}, outcome)
+		ctx = verifiedTokenContext{Context: ctx, outcome: outcome}
+		{{- if .NewErrorType}}
+		// See securityErrorsFirst.
+		sw := &securityWriter{ResponseWriter: w}
+		ctx = context.WithValue(ctx, securityWriterContextKey{}, sw)
+		w = sw
+		{{- end}}
+		srv.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// placeholderRoutes are the routes of operationRequirements one of whose
+// requirement strings may hold a {placeholder}: the only ones whose requests
+// bindRequestPlaceholders binds. BindRequirements leaves every other route's
+// requirements as they are, whatever the binding.
+var placeholderRoutes = map[string]struct{}{
+{{- range .PlaceholderRoutes}}
+	{{printf "%q" .}}: {},
+{{- end}}
 }
 
 func requestBinding(r *http.Request, route api.Route) entitlements.Binding {
@@ -755,6 +781,8 @@ func requestBinding(r *http.Request, route api.Route) entitlements.Binding {
 		// entitlementBindings.
 		return b
 	}
+	// The query string, parsed once, on the first query-sourced link.
+	var query url.Values
 	for key, chain := range spec {
 		for _, src := range chain {
 			var v string
@@ -762,7 +790,10 @@ func requestBinding(r *http.Request, route api.Route) entitlements.Binding {
 			case "path":
 				v = path[src.name]
 			case "query":
-				v = r.URL.Query().Get(src.name)
+				if query == nil {
+					query = r.URL.Query()
+				}
+				v = query.Get(src.name)
 			case "header":
 				v = r.Header.Get(src.name)
 			}
@@ -887,9 +918,13 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 		return nil, false, err
 	}
 
-	// Both keys are set together by bindRequestPlaceholders. A custom
-	// ServerConfig that replaces srv.Handler instead of wrapping it sets
-	// neither, and the operation's requirements cannot be found.
+	// bindRequestPlaceholders sets the route key on every route that has an
+	// operationRequirements entry, and the binding on those of them in
+	// placeholderRoutes. A custom ServerConfig that replaces srv.Handler
+	// instead of wrapping it sets neither, nor does the wrapper on a route
+	// the generator recorded no requirement for (a generator defect, see
+	// missingRequirementsLogged), and the operation's requirements cannot be
+	// found.
 	route, ok := ctx.Value(routeKeyContextKey{}).(string)
 	if !ok {
 		return nil, false, fmt.Errorf("no request binding (is srv.Handler wrapped, not replaced?)")
@@ -906,20 +941,20 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 			log.Printf("security: no operationRequirements entry for %q; refusing every call to it", route)
 		}
 	}
+	reqs := s.requirements[route]
+	if len(reqs) == 0 {
+		return nil, false, nil
+	}
 
 	// The held entitlements, bucketed as host-manager's gate buckets them
 	// (internal/auth/authorization.go userEntitlements): under "bearer" only
 	// when the token holds at least one. The checker refuses a scheme whose
 	// bucket is absent, so a token holding none satisfies no alternative
 	// that names bearer -- not even {bearer: []} -- exactly as at the gate,
-	// whose anonymous fallback the function doesn't apply. See
-	// kdex-tech/fngogen#25.
-	presented := entitlements.Entitlements{}
-	if len(held) > 0 {
-		presented["bearer"] = held
-	}
-	ent := s.checker.ParseEntitlements(presented)
-	for i, parsed := range s.requirements[route] {
+	// whose anonymous fallback the function doesn't apply. Parsed on the
+	// first alternative that binds, at most once. See kdex-tech/fngogen#25.
+	var ent *entitlements.ParsedEntitlements
+	for i, parsed := range reqs {
 		// Bind each {placeholder} to the instance this request addresses before
 		// verifying: unbound, it is a literal only a held wildcard satisfies. An
 		// alternative whose placeholder does not resolve is not satisfied, but
@@ -932,7 +967,15 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 			}
 			continue
 		}
-		if s.checker.VerifyParsedEntitlements(ent, bound) {
+		if ent == nil {
+			presented := entitlements.Entitlements{}
+			if len(held) > 0 {
+				presented["bearer"] = held
+			}
+			parsedHeld := s.checker.ParseEntitlements(presented)
+			ent = &parsedHeld
+		}
+		if s.checker.VerifyParsedEntitlements(*ent, bound) {
 			// The one satisfied alternative of the one handler: the token's
 			// claims are the caller's, with nothing to merge them into.
 			return context.WithValue(ctx, UserContextKey, claims), true, nil

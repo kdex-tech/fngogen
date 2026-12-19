@@ -1,6 +1,10 @@
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
 
 // operationRequirements builds the per-operation authorization table the
 // generated server enforces. ogen merges same-scheme security alternatives
@@ -65,4 +69,25 @@ func operationRequirements(spec map[string]any) (map[string][][]string, error) {
 		return nil, err
 	}
 	return table, nil
+}
+
+// placeholderRoutes returns, sorted, the routes of table (an
+// operationRequirements result) one of whose requirement strings holds a
+// "{": the only routes whose requests the generated bindRequestPlaceholders
+// resolves placeholders for. The entitlements library's BindRequirements
+// returns a requirement set without a placeholder unchanged, whatever the
+// binding, so every other route skips the work. A "{" anywhere counts, which
+// makes this a superset of the routes the library would bind; a route it
+// missed would get no binding and fail closed, never open.
+func placeholderRoutes(table map[string][][]string) []string {
+	routes := []string{}
+	for route, alts := range table {
+		if slices.ContainsFunc(alts, func(alt []string) bool {
+			return slices.ContainsFunc(alt, func(s string) bool { return strings.Contains(s, "{") })
+		}) {
+			routes = append(routes, route)
+		}
+	}
+	slices.Sort(routes)
+	return routes
 }
