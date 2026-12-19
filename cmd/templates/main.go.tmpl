@@ -16,6 +16,7 @@ import (
 	"{{.APIImport}}"
 
 	{{if .Security}}
+	"encoding/json"
 	"sort"
 	"strings"
 	"sync"
@@ -133,6 +134,16 @@ func SecurityErrorHandler(ctx context.Context, w http.ResponseWriter, r *http.Re
 			return
 		}
 	}
+	// A refused token's 401 says only that: why verification failed is for
+	// the function's log, not the client. See kdex-tech/fngogen#23.
+	var secErr *ogenerrors.SecurityError
+	if errors.As(err, &secErr) {
+		if !errors.Is(err, ogenerrors.ErrSecurityRequirementIsNotSatisfied) {
+			log.Printf("security: %s: %v", secErr.OperationName(), secErr.Err)
+		}
+		writeErrorMessage(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
 	ogenerrors.DefaultErrorHandler(ctx, w, r, err)
 }
 
@@ -162,6 +173,9 @@ type security struct {
 	leeway time.Duration
 	// jwks is nil until the host's JWKS has loaded. See NewSecurity.
 	jwks atomic.Pointer[keyfunc.JWKS]
+	// requirements is operationRequirements, parsed once: for each route,
+	// one ParsedRequirements per alternative, in the same order.
+	requirements map[string][]entitlements.ParsedRequirements
 }
 
 func NewSecurity() *security {
@@ -193,6 +207,13 @@ func NewSecurity() *security {
 		debug: debug == "true",
 		issuer: issuer,
 		leeway: clockSkew(),
+		requirements: map[string][]entitlements.ParsedRequirements{},
+	}
+	for route, alts := range operationRequirements {
+		for _, alt := range alts {
+			req := entitlements.Requirements{map[string][]string{"bearer": alt}}
+			s.requirements[route] = append(s.requirements[route], s.checker.ParseRequirements(req))
+		}
 	}
 
 	// Knative Revisions are immutable: a log.Fatal while the host is
@@ -281,7 +302,84 @@ func getJWKS(jwksURL string) (*keyfunc.JWKS, error) {
 		RefreshErrorHandler: func(err error) {
 			log.Printf("JWKS refresh from %s failed: %v", jwksURL, err)
 		},
+		ResponseExtractor: pinJWKS,
 	})
+}
+
+// asymmetricAlgs are the JWS algorithms a token may be signed with: public-key
+// signatures only. The host signs with RS256 or ES256.
+var asymmetricAlgs = []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}
+
+// pinJWKS reads the host's JWKS for keyfunc, keeping only public keys and
+// giving each one alg: the alg it declares, or the one its type implies (RS256
+// for RSA, ES256/ES384/ES512 for EC P-256/P-384/P-521, EdDSA for Ed25519). A
+// key whose alg is not asymmetric or does not fit its type -- a symmetric
+// (oct) key above all, which would verify an HMAC -- is dropped. keyfunc
+// then refuses a token whose alg is not its key's. See kdex-tech/fngogen#23.
+func pinJWKS(ctx context.Context, resp *http.Response) (json.RawMessage, error) {
+	raw, err := keyfunc.ResponseExtractorStatusOK(ctx, resp)
+	if err != nil {
+		return nil, err
+	}
+	var set struct {
+		Keys []map[string]any `json:"keys"`
+	}
+	if err := json.Unmarshal(raw, &set); err != nil {
+		return nil, err
+	}
+	kept := make([]map[string]any, 0, len(set.Keys))
+	for _, key := range set.Keys {
+		kty, _ := key["kty"].(string)
+		crv, _ := key["crv"].(string)
+		alg, _ := key["alg"].(string)
+		if alg == "" {
+			alg = impliedAlg(kty, crv)
+		}
+		if !algFitsKey(alg, kty) {
+			log.Printf("JWKS: ignoring key %v: alg %q does not fit a %q key, or is not a public-key signature", key["kid"], alg, kty)
+			continue
+		}
+		key["alg"] = alg
+		kept = append(kept, key)
+	}
+	return json.Marshal(map[string]any{"keys": kept})
+}
+
+// impliedAlg is the alg a JWK of type kty (and curve crv) verifies when it
+// declares none.
+func impliedAlg(kty, crv string) string {
+	switch {
+	case kty == "RSA":
+		return "RS256"
+	case kty == "EC" && crv == "P-256":
+		return "ES256"
+	case kty == "EC" && crv == "P-384":
+		return "ES384"
+	case kty == "EC" && crv == "P-521":
+		return "ES512"
+	case kty == "OKP" && crv == "Ed25519":
+		return "EdDSA"
+	}
+	return ""
+}
+
+// algFitsKey reports whether alg is a public-key signature a JWK of type kty
+// can verify.
+func algFitsKey(alg, kty string) bool {
+	for _, a := range asymmetricAlgs {
+		if a != alg {
+			continue
+		}
+		switch alg[:2] {
+		case "RS", "PS":
+			return kty == "RSA"
+		case "ES":
+			return kty == "EC"
+		default: // EdDSA
+			return kty == "OKP"
+		}
+	}
+	return false
 }
 
 type ContextKey string
@@ -469,6 +567,9 @@ func (s *security) parseJWT(tokenString string) (*jwt.Token, error) {
 		// the same leeway. See kdex-tech/fngogen#29.
 		jwt.WithLeeway(s.leeway),
 		jwt.WithIssuedAt(),
+		// Public-key signatures only, never none or an HMAC; pinJWKS ties
+		// each key to one of them. See kdex-tech/fngogen#23.
+		jwt.WithValidMethods(asymmetricAlgs),
 	)
 }
 
@@ -549,17 +650,16 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 	}
 
 	ent := s.checker.ParseEntitlements(entitlements.Entitlements{"bearer": held})
-	for _, alt := range alts {
-		req := entitlements.Requirements{map[string][]string{"bearer": alt}}
+	for i, parsed := range s.requirements[route] {
 		// Bind each {placeholder} to the instance this request addresses before
 		// verifying: unbound, it is a literal only a held wildcard satisfies. An
 		// alternative whose placeholder does not resolve is not satisfied, but
 		// does not stop the next one from admitting. See
 		// bindRequestPlaceholders.
-		bound, err := s.checker.BindRequirements(s.checker.ParseRequirements(req), binding)
+		bound, err := s.checker.BindRequirements(parsed, binding)
 		if err != nil {
 			if s.debug {
-				fmt.Println("[DEBUG] requirements", alt, "not bound to keys", bindingKeys(binding), ":", bindFailure(err))
+				fmt.Println("[DEBUG] requirements", alts[i], "not bound to keys", bindingKeys(binding), ":", bindFailure(err))
 			}
 			continue
 		}
