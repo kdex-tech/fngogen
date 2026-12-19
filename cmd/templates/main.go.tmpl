@@ -158,6 +158,8 @@ type security struct {
 	checker entitlements.EntitlementsChecker
 	debug bool
 	issuer string
+	// leeway is the clock skew allowed on exp, nbf and iat. See clockSkew.
+	leeway time.Duration
 	// jwks is nil until the host's JWKS has loaded. See NewSecurity.
 	jwks atomic.Pointer[keyfunc.JWKS]
 }
@@ -190,6 +192,7 @@ func NewSecurity() *security {
 		checker: *entitlements.NewEntitlementsChecker(anonymousEntitlements, "bearer", false),
 		debug: debug == "true",
 		issuer: issuer,
+		leeway: clockSkew(),
 	}
 
 	// Knative Revisions are immutable: a log.Fatal while the host is
@@ -208,6 +211,22 @@ func NewSecurity() *security {
 	}
 	s.jwks.Store(jwks)
 	return s
+}
+
+// clockSkew is the leeway allowed on a token's exp, nbf and iat:
+// CLOCK_SKEW_SECONDS, default 30s.
+func clockSkew() time.Duration {
+	const defaultSkew = 30 * time.Second
+	v := os.Getenv("CLOCK_SKEW_SECONDS")
+	if v == "" {
+		return defaultSkew
+	}
+	seconds, err := strconv.Atoi(v)
+	if err != nil || seconds < 0 {
+		log.Printf("ignoring invalid CLOCK_SKEW_SECONDS=%q; using %s", v, defaultSkew)
+		return defaultSkew
+	}
+	return time.Duration(seconds) * time.Second
 }
 
 // jwksRefreshRateLimit is the least time between two JWKS fetches triggered by
@@ -445,6 +464,11 @@ func (s *security) parseJWT(tokenString string) (*jwt.Token, error) {
 		jwt.WithAudience(s.audience),
 		jwt.WithIssuer(s.issuer),
 		jwt.WithExpirationRequired(),
+		// exp, nbf and iat are compared with the function pod's clock, which
+		// may drift from the host's. iat must not be in the future beyond
+		// the same leeway. See kdex-tech/fngogen#29.
+		jwt.WithLeeway(s.leeway),
+		jwt.WithIssuedAt(),
 	)
 }
 

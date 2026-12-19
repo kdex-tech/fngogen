@@ -1333,6 +1333,69 @@ func TestJWKSUnavailable(t *testing.T) {
 	runProbe(t, "jwks_unavailable", probe)
 }
 
+// TestGenerate_BearerClockSkew is kdex-tech/fngogen#29: exp and nbf are
+// checked with a leeway (CLOCK_SKEW_SECONDS, default 30s), so a few seconds of
+// drift between the host and the function's node doesn't refuse a fresh FAT,
+// and iat is validated: not in the future beyond that leeway.
+func TestGenerate_BearerClockSkew(t *testing.T) {
+	generateFixture(t, "t47", "../../test-fixtures/openapi-spec-bearer.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	entitlements "github.com/kdex-tech/entitlements/go"
+	"github.com/ogen-go/ogen/ogenerrors"
+
+	"function/api"
+)
+
+func TestClockSkew(t *testing.T) {
+	priv := startTestJWKS(t)
+	ctx := context.WithValue(context.Background(), routeKeyContextKey{}, "PUT /v1/users/{id}")
+	ctx = context.WithValue(ctx, bindingContextKey{}, entitlements.Binding{"id": "u1"})
+	at := func(d time.Duration) int64 { return time.Now().Add(d).Unix() }
+	mint := func(claims jwt.MapClaims) string {
+		claims["entitlements"] = []string{"foo", "bar"}
+		if _, ok := claims["exp"]; !ok {
+			claims["exp"] = at(time.Hour)
+		}
+		return mintTestJWT(t, priv, claims)
+	}
+	check := func(s *security, name string, claims jwt.MapClaims, accepted bool) {
+		t.Helper()
+		_, err := s.HandleBearer(ctx, "op", api.Bearer{Token: mint(claims)})
+		if got := err == nil; got != accepted {
+			t.Errorf("%s: accepted=%v, want %v (err: %v)", name, got, accepted, err)
+		}
+		if errors.Is(err, ogenerrors.ErrSkipServerSecurity) {
+			t.Errorf("%s: an invalid token was skipped, not refused", name)
+		}
+	}
+
+	s := NewSecurity()
+	check(s, "expired inside the leeway", jwt.MapClaims{"exp": at(-20 * time.Second)}, true)
+	check(s, "expired beyond the leeway", jwt.MapClaims{"exp": at(-60 * time.Second)}, false)
+	check(s, "nbf inside the leeway", jwt.MapClaims{"nbf": at(20 * time.Second)}, true)
+	check(s, "nbf beyond the leeway", jwt.MapClaims{"nbf": at(60 * time.Second)}, false)
+	check(s, "iat inside the leeway", jwt.MapClaims{"iat": at(20 * time.Second)}, true)
+	check(s, "iat beyond the leeway", jwt.MapClaims{"iat": at(60 * time.Second)}, false)
+
+	t.Setenv("CLOCK_SKEW_SECONDS", "5")
+	s = NewSecurity()
+	check(s, "CLOCK_SKEW_SECONDS=5: expired 20s ago", jwt.MapClaims{"exp": at(-20 * time.Second)}, false)
+	check(s, "CLOCK_SKEW_SECONDS=5: expired 2s ago", jwt.MapClaims{"exp": at(-2 * time.Second)}, true)
+}
+`
+	runProbe(t, "clock_skew", probe)
+}
+
 // TestGenerate_BearerBindsRequirementPlaceholders is kdex-tech/fngogen#15: the
 // generated security must bind each {placeholder} in an operation's
 // requirements from the request -- the op's x-entitlement-binding chain, else
