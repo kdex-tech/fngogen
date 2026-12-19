@@ -84,7 +84,7 @@ A KDexFunction's `spec.api` may declare several security schemes on an operation
 
 ### fngogen
 
-1. **Spec rewrite in `--prepare`.**
+1. **Spec rewrite in `--prepare`.** *(Amended by fngogen#25: alternatives holding an apiKey scheme are dropped, not rewritten, and oidc is refused. See "Scheme model since fngogen#25".)*
    - Rewrite every operation's `security`, and any top-level `security`, so that every non-empty alternative becomes `{bearer: [<union of that alternative's requirement strings across its schemes>]}`.
    - Empty alternatives `{}` stay as they are.
    - `components.securitySchemes` is reduced to a single `bearer` (`type: http`, `scheme: bearer`, `bearerFormat: JWT`) whenever any operation still declares security.
@@ -145,6 +145,8 @@ Record:
 
 ## Decided: every scheme is treated the same at the function
 
+*Superseded by fngogen#25: see "Scheme model since fngogen#25" below. apiKey alternatives are now dropped and oidc is refused, so the function no longer admits on alternatives the gate cannot satisfy, except oauth2 for non-bridged callers.*
+
 The function cannot mirror the gate's per-scheme buckets exactly (see the table above): the FAT does not record whether the caller came through the PAT bridge. Two options were weighed.
 
 - **Chosen: scheme-agnostic.** Any non-empty alternative is satisfied when `entitlements` holds the union of its strings.
@@ -152,6 +154,26 @@ The function cannot mirror the gate's per-scheme buckets exactly (see the table 
   - It is looser than the gate only on the two paths that skip the gate, and only for alternatives the gate cannot satisfy (apiKey-only, oidc-only, oauth2 for non-bridged callers). On both paths the token is host-issued and its `entitlements` are host-resolved, so admitting on them is still the host's authority, never the caller's own assertion.
   - No generated function in the fleet declares such alternatives today.
 - **Rejected: honor only `bearer` alternatives.** It would refuse every bridged MCP client on an oauth2-only generated operation, which the gate admits. It would also need a special rule so that an operation left with no alternatives refuses everyone instead of becoming unsecured.
+
+## Scheme model since fngogen#25
+
+Ruled 2026-12-19. The function only ever receives FATs. A function's api spec also tells the proxy which credential types to admit. Each scheme name in a requirement means:
+
+| Scheme name in a requirement | Proxy (host-manager gate, today) | Function (generated code) |
+|---|---|---|
+| `bearer` | checks the strings against the caller's entitlements | checks the strings against the FAT `entitlements` |
+| `oauth2` | checks the strings against entitlements, satisfiable only by API-key (PAT-bridge) callers; also publishes RFC 9728 metadata | checks the strings against the FAT `entitlements`, exactly like bearer |
+| `apiKeyCookie` / `apiKeyHeader` / `apiKeyQuery` | a marker: "this function accepts API keys", which turns on the PASETO bridge. An alternative containing an apiKey scheme can never be satisfied at the gate, because nothing fills that slot. | ignored: an alternative containing an apiKey scheme is dropped |
+| `oidc` (`openIdConnect`) | nothing | refused at admission (and at generation) |
+
+- **Where it lives.** `functionAlternatives` (`cmd/prepare_security.go`) applies the model to one security array. `--prepare` (`bearerOnlySecurity`) rewrites each kept non-empty alternative to `{bearer: <union>}` and drops the apiKey ones. `operationRequirements` builds the table from the same kept alternatives, so a prepared and an unprepared spec give the same table. `{}` and `security: []` stay as they are. Unknown scheme names are kept and unioned, as before.
+- **Refusals** (defence in depth: nexus-manager's KDexFunction admission applies the same three rules first). Each names the location (`METHOD /path` or `top-level`; admission says `spec.api.paths[/path].method`) and, per alternative, its index; after the location the wording is the same as admission's:
+  1. any `oidc` or `openIdConnect` key, anywhere, including the top level when no operation inherits it: `PUT /x security[N]: scheme "oidc" is not supported: a function only receives FATs; use bearer or oauth2`;
+  2. an operation whose effective security is non-empty and in which every alternative contains an apiKey scheme (and no `{}`): `PUT /x: every security alternative requires an apiKey scheme, which nothing can satisfy at the gate; add a bearer or oauth2 alternative (an apiKey scheme only marks that the function also accepts API keys)`;
+  3. an alternative mixing an apiKey scheme with `bearer` or `oauth2`: `PUT /x security[N]: alternative mixes apiKeyHeader with bearer, which can never be satisfied at the gate; use separate alternatives, e.g. [{bearer: [...]}, {apiKeyHeader: [...]}]`.
+- **The live knowdb shape** `[{bearer: [x]}, {apiKeyHeader: [x]}, {apiKeyQuery: [x]}]` (service-backed, so not generated, but seen by admission) passes, and generates `{bearer: [x]}` only.
+- **The stderr warning for scopeless non-bearer alternatives is gone.** A scopeless apiKey alternative used to become "any valid FAT"; it is now dropped, and if it was the operation's only alternative, generation fails (rule 2).
+- **"Signed in" apart from "entitled".** `{bearer: []}` requires a token with no entitlement beyond it; `{}` is anonymous. On an optional-auth operation (`[{}, {bearer: [a]}]`) a valid token lacking `a` is still admitted through `{}`, as the gate does. The generated `VerifiedTokenContextKey` holds the claims (`jwt.MapClaims`) of any token that verified, whether or not an alternative was satisfied; `UserContextKey` keeps its meaning (an alternative was satisfied). Because ogen discards a skipped security handler's context, `HandleBearer` records the claims on the request's `authOutcome`, and `bindRequestPlaceholders` wraps the request context in `verifiedTokenContext`, which answers `VerifiedTokenContextKey` from it. Neither value is ever logged.
 
 ## Calls made by the designer (check these)
 

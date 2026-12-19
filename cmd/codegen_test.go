@@ -30,9 +30,8 @@ func Test_run(t *testing.T) {
 		{name: "with apiKey security - cookie", openapi: "openapi-spec-apikey-cookie.json"},
 		{name: "with apiKey security - header", openapi: "openapi-spec-apikey-header.json"},
 		{name: "with apiKey security - query", openapi: "openapi-spec-apikey-query.json"},
-		// ogen cannot generate openIdConnect, so this case only works because
-		// --prepare rewrites it to bearer first.
-		{name: "with openIdConnect security", openapi: "openapi-spec-openIdConnect.json"},
+		// openapi-spec-openIdConnect.json is refused: see
+		// TestRun_RefusesOIDCFixture.
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -216,8 +216,9 @@ func TestGenerate_BearerAlternativesStaySeparate(t *testing.T) {
 // PUT /v1/users/{id} is [{}, {bearer:[a]}], PUT /v1/roles/{key} has no {},
 // GET /v1/health is security: []. testdata/optional_auth_server.go.txt wraps
 // the generated security, error handler and request binding around a handler
-// whose GenV1UsersIDPut answers 500 with "claims=<whether the context carries
-// the token's claims>".
+// whose GenV1UsersIDPut answers 500 with "claims=<whether UserContextKey
+// carries the token's claims> verified=<whether VerifiedTokenContextKey does>
+// sub=<the verified sub>".
 //
 // Falling through: on an operation that also declares an empty alternative
 // ({}), a token that satisfies no other alternative is skipped and the call
@@ -247,6 +248,13 @@ func TestGenerate_OptionalAuth(t *testing.T) {
 	t.Run("under-entitled token falls through, not 403", func(t *testing.T) {
 		runProbeFile(t, "optional_auth_status")
 	})
+	// kdex-tech/fngogen#25: the handler can tell a verified token from an
+	// entitled one. VerifiedTokenContextKey carries the claims of any token
+	// that verified, even one admitted only through {}; UserContextKey only
+	// those of a token that satisfied an alternative.
+	t.Run("verified identity apart from entitlement", func(t *testing.T) {
+		runProbeFile(t, "verified_identity")
+	})
 	// kdex-tech/fngogen#28 must not open optional auth either: while the JWKS
 	// hasn't loaded, a request with no token is served on {} and security: []
 	// operations, but one carrying a token to a secured operation is 503,
@@ -256,23 +264,24 @@ func TestGenerate_OptionalAuth(t *testing.T) {
 	})
 }
 
-// TestGenerate_NonBearerSchemesAcceptOnlyTheFAT is kdex-tech/fngogen#18: a spec
-// that declares oauth2, openIdConnect or apiKey security is served by the
-// host-minted FAT alone, whose `entitlements` are the only authority. The
-// requirement strings come from the declaration (oauth2/oidc scopes; an apiKey
-// declares none, so any valid FAT is enough), but `scope`/`scopes` claims and
-// the apiKey credential locations are never read.
+// TestGenerate_NonBearerSchemesAcceptOnlyTheFAT is kdex-tech/fngogen#18 and
+// #25: a spec that declares oauth2 or apiKey security is served by the
+// host-minted FAT alone, whose `entitlements` are the only authority. oauth2
+// strings are checked exactly like bearer ones. An alternative holding an
+// apiKey scheme only tells the proxy to accept API keys, so the function drops
+// it: it never widens access, not even a scopeless {apiKeyCookie: []} beside a
+// bearer alternative. The apiKey fixtures carry the shape knowdb's functions
+// declare: [{bearer: [x]}, {apiKeyHeader: [x]}, {apiKeyQuery: [x]}].
+// `scope`/`scopes` claims and the apiKey credential locations are never read.
 func TestGenerate_NonBearerSchemesAcceptOnlyTheFAT(t *testing.T) {
 	for _, tc := range []struct {
 		name, fixture, method string
 		need                  []string
-		apiKey                bool
 	}{
-		{"oauth2", "oauth2", "PUT", []string{"users:read", "users:write"}, false},
-		{"openIdConnect", "openIdConnect", "GET", []string{"email"}, false},
-		{"apiKey header", "apikey-header", "PUT", []string{}, true},
-		{"apiKey cookie", "apikey-cookie", "PUT", []string{}, true},
-		{"apiKey query", "apikey-query", "PUT", []string{}, true},
+		{"oauth2", "oauth2", "PUT", []string{"users:read", "users:write"}},
+		{"apiKey header and query beside bearer (knowdb)", "apikey-header", "PUT", []string{"users:write"}},
+		{"scopeless apiKey cookie beside bearer", "apikey-cookie", "PUT", []string{"users:write"}},
+		{"apiKey query beside bearer", "apikey-query", "PUT", []string{"users:write"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			generateFixture(t, "openapi-spec-"+tc.fixture+".json")
@@ -287,7 +296,7 @@ func TestGenerate_NonBearerSchemesAcceptOnlyTheFAT(t *testing.T) {
 
 			writeJWTProbeHelpers(t)
 			// testdata/non_bearer_probe.go.txt is a fmt template.
-			probe := fmt.Sprintf(probeSource(t, "non_bearer_probe"), tc.need, tc.apiKey, tc.method)
+			probe := fmt.Sprintf(probeSource(t, "non_bearer_probe"), tc.need, tc.method)
 			runProbe(t, "non_bearer", probe)
 		})
 	}

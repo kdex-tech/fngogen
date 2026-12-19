@@ -276,14 +276,38 @@ func writeErrorMessage(w http.ResponseWriter, code int, message string) {
 }
 
 // authOutcome is what the security handler found for one request: forbidden
-// is set when a valid token satisfied none of the operation's alternatives.
-// bindRequestPlaceholders puts one on every request's context; ogen discards
-// the context of a skipped security handler, so it is a pointer.
+// is set when a valid token satisfied none of the operation's alternatives,
+// and verified holds the claims of a token that verified, whether or not it
+// satisfied one (see VerifiedTokenContextKey). bindRequestPlaceholders puts
+// one on every request's context; ogen discards the context of a skipped
+// security handler, so it is a pointer.
 type authOutcome struct {
 	forbidden bool
+	verified  jwt.MapClaims
 }
 
 type authOutcomeContextKey struct{}
+
+// verifiedTokenContext is the request context bindRequestPlaceholders hands
+// ogen: it answers VerifiedTokenContextKey from the request's authOutcome,
+// which HandleBearer fills in after ogen has already derived the handler's
+// context from this one, and passes every other key to the context it wraps.
+// It answers nil, not a nil jwt.MapClaims, while no token has verified, so
+// the type assertion's ok tells the two apart.
+type verifiedTokenContext struct {
+	context.Context
+	outcome *authOutcome
+}
+
+func (c verifiedTokenContext) Value(key any) any {
+	if k, ok := key.(ContextKey); ok && k == VerifiedTokenContextKey {
+		if c.outcome.verified == nil {
+			return nil
+		}
+		return c.outcome.verified
+	}
+	return c.Context.Value(key)
+}
 
 type security struct {
 	audience string
@@ -583,8 +607,23 @@ func algFitsKey(alg, kty string) bool {
 type ContextKey string
 
 const (
-	UserContextKey         ContextKey = "user"
+	// UserContextKey holds the token's claims (jwt.MapClaims) when one of
+	// the operation's non-empty alternatives admitted the call: the caller
+	// is entitled. Unset when the call was admitted through {} alone.
+	UserContextKey ContextKey = "user"
+	// RequestTokenContextKey holds the raw inbound bearer token. See
+	// RequestTokenFromContext.
 	RequestTokenContextKey ContextKey = "request-token"
+	// VerifiedTokenContextKey holds the claims (jwt.MapClaims) of a bearer
+	// token that verified (signature, issuer, audience, exp, sub, a
+	// well-formed entitlements claim), whether or not it satisfied an
+	// alternative: the caller is signed in, not necessarily entitled. On an
+	// operation such as [{}, {bearer: [a]}], a token lacking a is admitted
+	// through {} with this set and UserContextKey unset. Unset when no token
+	// was presented, and on operations that verify none ({}-only or
+	// security: []). Never authorize on it, and never log its values: they
+	// carry PII. See kdex-tech/fngogen#25.
+	VerifiedTokenContextKey ContextKey = "verified-token"
 )
 
 // RequestTokenFromContext returns the raw inbound bearer token carried on the
@@ -618,11 +657,14 @@ var entitlementBindings = map[string]map[string][]bindingSource{
 
 // operationRequirements is every operation's security alternatives, keyed
 // "METHOD /path" like entitlementBindings: one requirement list per non-empty
-// alternative of the spec, any one of which admits the call. An empty list
-// asks only for a valid token. An operation whose alternatives are all empty
-// ({}) has no entry. HandleBearer authorizes from this table, not from the
-// roles ogen passes it, because ogen merges same-scheme alternatives into a
-// single list that must hold in full. See kdex-tech/fngogen#18.
+// alternative the function checks, any one of which admits the call: the
+// bearer and oauth2 strings of the spec's alternatives, those holding an
+// apiKey scheme dropped (an apiKey only tells the proxy to accept API keys).
+// An empty list asks only for a valid token. An operation whose alternatives
+// are all empty ({}) has no entry. HandleBearer authorizes from this table,
+// not from the roles ogen passes it, because ogen merges same-scheme
+// alternatives into a single list that must hold in full. See
+// kdex-tech/fngogen#18 and #25.
 //
 // WORKAROUND for ogen v1.24.0 (@latest as of 2026-11-01), whose
 // operationRoles<Scheme> is one merged list per operation and scheme
@@ -677,7 +719,9 @@ func bindRequestPlaceholders(srv *api.Server) http.Handler {
 			b := requestBinding(r, route)
 			ctx := context.WithValue(r.Context(), bindingContextKey{}, b)
 			ctx = context.WithValue(ctx, routeKeyContextKey{}, r.Method+" "+route.PathPattern())
-			ctx = context.WithValue(ctx, authOutcomeContextKey{}, &authOutcome{})
+			outcome := &authOutcome{}
+			ctx = context.WithValue(ctx, authOutcomeContextKey{}, outcome)
+			ctx = verifiedTokenContext{Context: ctx, outcome: outcome}
 			{{- if .NewErrorType}}
 			// See securityErrorsFirst.
 			sw := &securityWriter{ResponseWriter: w}
@@ -780,26 +824,33 @@ func (s *security) parseJWT(tokenString string) (*jwt.Token, error) {
 // HandleBearer is the function's only security handler: whatever schemes the
 // spec declares, the one credential a generated function accepts is the
 // host-minted Function Access Token, and its only authority is the token's
-// `entitlements` claim (fngogen --prepare rewrites every scheme to bearer).
+// `entitlements` claim (fngogen --prepare rewrites the bearer and oauth2
+// alternatives to bearer and drops the apiKey ones).
 //
 // A token that fails verification is an error, which ogen answers with 401. A
 // valid token that satisfies none of the operation's alternatives is skipped
 // (ogenerrors.ErrSkipServerSecurity): ogen then refuses the call -- with 403,
 // see SecurityErrorHandler -- unless the operation also declares an empty
 // alternative ({}), in which case the call proceeds as anonymous, without the
-// token's claims. See kdex-tech/fngogen#18 and #21.
+// token's claims under UserContextKey. Either way a valid token's claims are
+// under VerifiedTokenContextKey. See kdex-tech/fngogen#18, #21 and #25.
 func (s *security) HandleBearer(ctx context.Context, operationName api.OperationName, t api.Bearer) (context.Context, error) {
 	token, err := s.parseJWT(t.Token)
 	if err != nil || !token.Valid {
 		return nil, fmt.Errorf("invalid token: %w", err)
 	}
 
-	authed, ok, err := s.authorize(context.WithValue(ctx, RequestTokenContextKey, t.Token), token.Claims.(jwt.MapClaims))
+	claims := token.Claims.(jwt.MapClaims)
+	authed, ok, err := s.authorize(context.WithValue(ctx, RequestTokenContextKey, t.Token), claims)
 	if err != nil {
 		return nil, err
 	}
+	o, found := ctx.Value(authOutcomeContextKey{}).(*authOutcome)
+	if found {
+		o.verified = claims
+	}
 	if !ok {
-		if o, found := ctx.Value(authOutcomeContextKey{}).(*authOutcome); found {
+		if found {
 			o.forbidden = true
 		}
 		return nil, ogenerrors.ErrSkipServerSecurity

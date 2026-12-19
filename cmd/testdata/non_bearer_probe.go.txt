@@ -1,7 +1,7 @@
 package main
 
 // A fmt template: TestGenerate_NonBearerSchemesAcceptOnlyTheFAT fills in the
-// requirement strings, whether the scheme is an apiKey, and the method.
+// requirement strings and the method.
 
 import (
 	"net/http"
@@ -17,7 +17,6 @@ func TestNonBearer(t *testing.T) {
 	base := startFunction(t)
 	exp := time.Now().Add(time.Hour).Unix()
 	need := %#v
-	apiKey := %v
 	mint := func(extra jwt.MapClaims) string {
 		extra["exp"] = exp
 		return mintTestJWT(t, priv, extra)
@@ -37,11 +36,13 @@ func TestNonBearer(t *testing.T) {
 	}
 
 	assertAdmitted(t, do(mint(jwt.MapClaims{"entitlements": need}), nil), true, "FAT holding the declared strings")
-	if !apiKey {
-		assertAdmitted(t, do(mint(jwt.MapClaims{"entitlements": []string{"other"}}), nil), false, "FAT lacking them")
-		assertAdmitted(t, do(mint(jwt.MapClaims{"scope": strings.Join(need, " ")}), nil), false, "scope claim only")
-		assertAdmitted(t, do(mint(jwt.MapClaims{"scopes": need}), nil), false, "scopes claim only")
-	}
+	// An apiKey alternative is dropped, never widened: a FAT lacking the
+	// bearer or oauth2 strings is refused, even beside a scopeless
+	// {apiKeyCookie: []}. See kdex-tech/fngogen#25.
+	assertAdmitted(t, do(mint(jwt.MapClaims{"entitlements": []string{"other"}}), nil), false, "FAT lacking them")
+	assertAdmitted(t, do(mint(jwt.MapClaims{}), nil), false, "FAT with no entitlements")
+	assertAdmitted(t, do(mint(jwt.MapClaims{"scope": strings.Join(need, " ")}), nil), false, "scope claim only")
+	assertAdmitted(t, do(mint(jwt.MapClaims{"scopes": need}), nil), false, "scopes claim only")
 
 	assertAdmitted(t, do("", func(r *http.Request) { r.Header.Set("X-API-TOKEN", "v4.public.x") }), false, "X-API-TOKEN header")
 	assertAdmitted(t, do("", func(r *http.Request) { r.AddCookie(&http.Cookie{Name: "X-API-TOKEN", Value: "v4.public.x"}) }), false, "X-API-TOKEN cookie")

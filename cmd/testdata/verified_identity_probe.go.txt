@@ -1,0 +1,44 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+// TestVerifiedIdentity: on PUT /v1/users/{id}, [{}, {bearer: [a]}], the
+// handler tells "signed in" (VerifiedTokenContextKey) from "entitled"
+// (UserContextKey). A verified token lacking a is admitted through {} with
+// UserContextKey empty but its claims under VerifiedTokenContextKey; no token
+// leaves both unset; a refused token never reaches the handler.
+func TestVerifiedIdentity(t *testing.T) {
+	priv := startTestJWKS(t)
+	base := startClaimsReporter(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, token string
+		status      int
+		body        string
+	}{
+		{"no token", "", http.StatusInternalServerError, "claims=false verified=false"},
+		{"token lacking a", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"x"}, "exp": exp}), http.StatusInternalServerError, "claims=false verified=true sub=alice"},
+		{"token with no entitlements claim", mintTestJWT(t, priv, jwt.MapClaims{"exp": exp}), http.StatusInternalServerError, "claims=false verified=true sub=alice"},
+		{"token holding a", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"a"}, "exp": exp}), http.StatusInternalServerError, "claims=true verified=true sub=alice"},
+		{"bad signature", mintTestJWT(t, other, jwt.MapClaims{"entitlements": []string{"a"}, "exp": exp}), http.StatusUnauthorized, ""},
+	} {
+		status, body := call(t, "PUT", base+"/v1/users/u1", tc.token)
+		if status != tc.status || !strings.Contains(body, tc.body) {
+			t.Errorf("%s: status %d body %s, want %d with %q", tc.name, status, body, tc.status, tc.body)
+		}
+	}
+}

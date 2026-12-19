@@ -15,7 +15,11 @@ call (an operation that also declares {} may run without them):
 
 	claims, ok := ctx.Value(UserContextKey).(jwt.MapClaims)
 
-and the raw token, to exchange it for one addressed to another function, with
+To know whether a verified token was presented at all -- signed in, though
+not necessarily entitled, as on [{}, {bearer: [a]}] with a token lacking a --
+read VerifiedTokenContextKey the same way. Never authorize on it.
+
+The raw token, to exchange it for one addressed to another function, is
 RequestTokenFromContext(ctx). Do not log claim values: they carry PII. See
 main.go.
 {{- end}}

@@ -16,19 +16,23 @@ import "fmt"
 // hands the security handler the alternative it is checking.
 //
 // Keys are "METHOD /path", the key format of entitlementBindings. Each value
-// holds one []string per non-empty alternative (the union of that alternative's
-// scheme strings, via unionAlternative), in declaration order; satisfying any
-// one alternative admits the call. An operation inherits the top-level
-// security when it has no security key or a null one, as ogen does. An
-// operation whose effective security is [] or contains only {} alternatives
-// has no entry, and {} alternatives are dropped from an operation that also
-// has non-empty ones. The result is the same for a prepared and an unprepared
-// spec. A malformed security value is an error (see securityOf and
-// unionAlternative): generation fails rather than drop or weaken a requirement,
-// as does a path item whose operations it cannot see (see eachOperation).
+// holds one []string per non-empty alternative the function checks (the union
+// of that alternative's bearer and oauth2 strings, via unionAlternative), in
+// declaration order; satisfying any one alternative admits the call. An
+// alternative holding an apiKey scheme is dropped, and an oidc scheme, an
+// operation only API keys could satisfy, or an alternative mixing an apiKey
+// scheme with bearer or oauth2 is an error (see functionAlternatives). An
+// operation inherits the top-level security when it has no security key or a
+// null one, as ogen does. An operation whose effective security is [] or
+// leaves only {} alternatives has no entry, and {} alternatives are dropped
+// from an operation that also has non-empty ones. The result is the same for
+// a prepared and an unprepared spec. A malformed security value is an error
+// (see securityOf and unionAlternative): generation fails rather than drop or
+// weaken a requirement, as does a path item whose operations it cannot see
+// (see eachOperation).
 func operationRequirements(spec map[string]any) (map[string][][]string, error) {
 	table := map[string][][]string{}
-	top, _, err := securityOf(spec, "top-level security")
+	top, err := checkSecurity(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -37,9 +41,13 @@ func operationRequirements(spec map[string]any) (map[string][][]string, error) {
 		if err != nil {
 			return err
 		}
+		kept, err := functionAlternatives(sec, "security of "+key, true)
+		if err != nil {
+			return err
+		}
 		var alts [][]string
-		for _, a := range sec {
-			if alt := a.(map[string]any); len(alt) > 0 {
+		for _, alt := range kept {
+			if len(alt) > 0 {
 				union, err := unionAlternative(alt)
 				if err != nil {
 					return fmt.Errorf("security of %s: %w", key, err)

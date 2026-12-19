@@ -13,19 +13,111 @@ import (
 // host-minted JWT (FAT) presented as a bearer token.
 const bearerSchemeName = "bearer"
 
+// oauth2SchemeName is checked at the function exactly like bearer: its strings
+// against the FAT's entitlements. At the proxy only API-key (PAT-bridge)
+// callers can satisfy it.
+const oauth2SchemeName = "oauth2"
+
+// apiKeySchemeNames are the schemes that only mark, for the proxy, that the
+// function accepts API keys (which turns its PASETO bridge on). Nothing fills
+// their slot at the gate, so the function drops every alternative holding one.
+var apiKeySchemeNames = []string{"apiKeyCookie", "apiKeyHeader", "apiKeyQuery"}
+
+// oidcSchemeNames are refused at admission and at generation: no caller of a
+// function ever presents an OpenID Connect token.
+var oidcSchemeNames = []string{"oidc", "openIdConnect"}
+
+// functionAlternatives applies the scheme model to sec, the security
+// alternatives found at where ("top-level security" or "security of METHOD
+// /path"), and returns those the function checks, in declaration order: {}
+// stays, an alternative holding an apiKey scheme is dropped, any other is
+// kept. It refuses, naming the location and the alternative's index, an oidc
+// (or openIdConnect) scheme and an alternative that mixes an apiKey scheme
+// with bearer or oauth2. For an operation's effective security (operation
+// true) it also refuses a non-empty sec left with no alternative, which
+// nothing could satisfy. nexus-manager's KDexFunction admission applies the
+// same three rules; after the location ("METHOD /path" or "top-level" here,
+// "spec.api.paths[/path].method" there) the messages are word for word the
+// same. This is defence in depth. A malformed scheme value is an error even
+// in an alternative that is dropped. See kdex-tech/fngogen#25.
+func functionAlternatives(sec []any, where string, operation bool) ([]map[string]any, error) {
+	loc := strings.TrimSuffix(strings.TrimPrefix(where, "security of "), " security")
+	kept := []map[string]any{}
+	for i, a := range sec {
+		alt := a.(map[string]any)
+		if _, err := unionAlternative(alt); err != nil {
+			return nil, fmt.Errorf("%s: %w", where, err)
+		}
+		names := slices.Sorted(maps.Keys(alt))
+		var apiKey, checked string
+		for _, name := range names {
+			switch {
+			case slices.Contains(oidcSchemeNames, name):
+				return nil, fmt.Errorf("%s security[%d]: scheme %q is not supported: a function only receives FATs; use bearer or oauth2", loc, i, name)
+			case slices.Contains(apiKeySchemeNames, name):
+				if apiKey == "" {
+					apiKey = name
+				}
+			case name == bearerSchemeName || name == oauth2SchemeName:
+				if checked == "" {
+					checked = name
+				}
+			}
+		}
+		if apiKey != "" && checked != "" {
+			return nil, fmt.Errorf("%s security[%d]: alternative mixes %s with %s, which can never be satisfied at the gate; use separate alternatives, e.g. [{%s: [...]}, {%s: [...]}]", loc, i, apiKey, checked, checked, apiKey)
+		}
+		if apiKey == "" {
+			kept = append(kept, alt)
+		}
+	}
+	if operation && len(sec) > 0 && len(kept) == 0 {
+		return nil, fmt.Errorf("%s: every security alternative requires an apiKey scheme, which nothing can satisfy at the gate; add a bearer or oauth2 alternative (an apiKey scheme only marks that the function also accepts API keys)", loc)
+	}
+	return kept, nil
+}
+
+// checkSecurity applies functionAlternatives to the top-level security and to
+// every operation's effective security, so an error names the operation an
+// unsatisfiable inherited requirement would guard. It returns the top-level
+// alternatives.
+func checkSecurity(doc map[string]any) ([]any, error) {
+	top, _, err := securityOf(doc, "top-level security")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := functionAlternatives(top, "top-level security", false); err != nil {
+		return nil, err
+	}
+	err = eachOperation(doc, func(key string, op map[string]any) error {
+		sec, err := effectiveSecurity(top, op, key)
+		if err != nil {
+			return err
+		}
+		_, err = functionAlternatives(sec, "security of "+key, true)
+		return err
+	})
+	return top, err
+}
+
 // bearerOnlySecurity rewrites every security alternative of the spec (the
-// top-level one and each operation's) to bearer-only, so a generated function
-// accepts only the host-minted JWT whatever scheme the author declared. A
-// non-empty alternative becomes {"bearer": <union of its schemes' strings>};
-// an empty alternative ({}) stays empty, an operation without a security key
-// (or with security: null) is left to inherit, and security: [] stays an
-// explicit opt-out. When any scheme is still referenced,
-// components.securitySchemes becomes exactly the canonical bearer scheme. It
-// reports whether doc changed; a spec already in canonical form, or with no
-// security at all, reports false. A malformed security value is an error (see
-// securityOf), as is a path item it cannot see into (see eachOperation), and
-// doc must then be discarded: it may be partly rewritten.
+// top-level one and each operation's) to what the function checks, under the
+// one bearer scheme, so a generated function accepts only the host-minted JWT
+// whatever scheme the author declared (see functionAlternatives, whose
+// refusals it returns before changing anything). A kept non-empty alternative
+// becomes {"bearer": <union of its schemes' strings>}; an empty alternative
+// ({}) stays empty; an alternative holding an apiKey scheme is dropped; an
+// operation without a security key (or with security: null) is left to
+// inherit, and security: [] stays an explicit opt-out. When any scheme is
+// still referenced, components.securitySchemes becomes exactly the canonical
+// bearer scheme. It reports whether doc changed; a spec already in canonical
+// form, or with no security at all, reports false. A malformed security value
+// is an error (see securityOf), as is a path item it cannot see into (see
+// eachOperation).
 func bearerOnlySecurity(doc map[string]any) (bool, error) {
+	if _, err := checkSecurity(doc); err != nil {
+		return false, err
+	}
 	changed := false
 	used := false
 	rewrite := func(holder map[string]any, where string) error {
@@ -33,11 +125,14 @@ func bearerOnlySecurity(doc map[string]any) (bool, error) {
 		if err != nil || !present {
 			return err
 		}
-		out := make([]any, len(sec))
-		for i, a := range sec {
-			alt := a.(map[string]any)
+		kept, err := functionAlternatives(sec, where, false)
+		if err != nil {
+			return err
+		}
+		out := make([]any, len(kept))
+		for i, alt := range kept {
 			if len(alt) == 0 {
-				out[i] = a
+				out[i] = alt
 				continue
 			}
 			used = true
@@ -86,13 +181,13 @@ func bearerOnlySecurity(doc map[string]any) (bool, error) {
 }
 
 // eachOperation calls fn with the "METHOD /path" key of every operation in
-// doc's paths, in path then bindingMethods order, so errors and warnings come
-// out in a stable order. A path item holding operations outside the fixed
-// method fields is an error naming its shape, before fn sees any of its
-// operations: neither the security rewrite nor the requirement table can see
-// into it, so its operations would keep their declared schemes at ogen and get
-// no requirement entry. That fails closed, but only at request time and
-// without saying why. kdex-fnnodejsgen's src/parse.ts rejects the same shapes.
+// doc's paths, in path then bindingMethods order, so errors come out in a
+// stable order. A path item holding operations outside the fixed method
+// fields is an error naming its shape, before fn sees any of its operations:
+// neither the security rewrite nor the requirement table can see into it, so
+// its operations would keep their declared schemes at ogen and get no
+// requirement entry. That fails closed, but only at request time and without
+// saying why. kdex-fnnodejsgen's src/parse.ts rejects the same shapes.
 func eachOperation(doc map[string]any, fn func(key string, op map[string]any) error) error {
 	paths, _ := doc["paths"].(map[string]any)
 	for _, path := range slices.Sorted(maps.Keys(paths)) {
@@ -131,44 +226,6 @@ func effectiveSecurity(top []any, op map[string]any, key string) ([]any, error) 
 		return own, nil
 	}
 	return top, nil
-}
-
-// scopelessNonBearerWarnings names each operation guarded by a non-empty
-// alternative declared only under non-bearer schemes whose strings union to
-// none, such as [{"apiKeyHeader": []}]. Rewritten to {"bearer": []}, it admits
-// any valid FAT. Such specs are legal and common (knowdb's), so this is a
-// warning, not an error; but an author who declared an apiKey may have meant
-// more. A scheme counts as bearer by its name, as the rewrite emits it. It
-// must run before bearerOnlySecurity, which erases the scheme names. Its
-// counterpart in kdex-fnnodejsgen is src/parse.ts; the wording is shared.
-func scopelessNonBearerWarnings(doc map[string]any) ([]string, error) {
-	top, _, err := securityOf(doc, "top-level security")
-	if err != nil {
-		return nil, err
-	}
-	var warnings []string
-	err = eachOperation(doc, func(key string, op map[string]any) error {
-		sec, err := effectiveSecurity(top, op, key)
-		if err != nil {
-			return err
-		}
-		for _, a := range sec {
-			alt := a.(map[string]any)
-			if _, bearer := alt[bearerSchemeName]; bearer || len(alt) == 0 {
-				continue
-			}
-			union, err := unionAlternative(alt)
-			if err != nil {
-				return fmt.Errorf("security of %s: %w", key, err)
-			}
-			if len(union) == 0 {
-				warnings = append(warnings, key+`: an alternative with no requirement strings under non-bearer schemes becomes "any valid FAT" at the function`)
-				return nil
-			}
-		}
-		return nil
-	})
-	return warnings, err
 }
 
 // securityOf returns holder's security alternatives (the spec's top-level

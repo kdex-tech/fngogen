@@ -13,9 +13,28 @@ These apply to every function whose spec declares security, at its next regenera
 
 ### Only the Function Access Token is accepted (#18)
 
-- Whatever schemes the spec declares (bearer, oauth2, openIdConnect, apiKey), the function accepts one credential: the host-minted Function Access Token (FAT) in `Authorization: Bearer`.
+- Whatever schemes the spec declares, the function accepts one credential: the host-minted Function Access Token (FAT) in `Authorization: Bearer`.
 - Its only authority is the `entitlements` claim, checked against each security alternative of the operation. `scope`, `scopes` and `scp` grant nothing. API keys in headers, cookies or the query are not read.
-- An operation that also declares an empty alternative (`{}`) admits a caller with no token, or with a valid token that satisfies no other alternative. That call runs without claims.
+- An operation that also declares an empty alternative (`{}`) admits a caller with no token, or with a valid token that satisfies no other alternative. That call runs without claims under `UserContextKey` (see "Claims and logs").
+
+### What each security scheme means (#25)
+
+A function's spec also tells the proxy which credentials to admit. Each scheme name in a security requirement means:
+
+| Scheme | Proxy (host-manager gate) | Function (generated code) |
+|---|---|---|
+| `bearer` | checks the strings against the caller's entitlements | checks the strings against the FAT's `entitlements` |
+| `oauth2` | checks the strings against entitlements, satisfiable only by API-key (PAT-bridge) callers; also publishes RFC 9728 metadata | checks the strings against the FAT's `entitlements`, exactly like `bearer` |
+| `apiKeyCookie` / `apiKeyHeader` / `apiKeyQuery` | a marker, "this function accepts API keys", which turns on the PASETO bridge. An alternative holding one can never be satisfied at the gate. | ignored: an alternative holding one is dropped |
+| `oidc` (`openIdConnect`) | nothing | refused, at admission and at generation |
+
+- Declare API keys as their own alternatives beside a `bearer` or `oauth2` one, for example `[{bearer: [x]}, {apiKeyHeader: [x]}, {apiKeyQuery: [x]}]`. The function checks `{bearer: [x]}` only.
+- `{bearer: []}` asks for a valid token and nothing more: no token gets 401. `{}` (or `security: []` on the operation) is anonymous: no token needed.
+- Admission (nexus-manager) and generation both refuse, naming the operation and the alternative:
+  - any `oidc` or `openIdConnect` scheme, anywhere;
+  - an operation whose every alternative holds an apiKey scheme (and no `{}`): nothing can satisfy it;
+  - an alternative that mixes an apiKey scheme with `bearer` or `oauth2`, such as `{apiKeyHeader: [], bearer: [x]}`: nothing can satisfy it at the gate. Use separate alternatives.
+- **Breaking:** before #25 an apiKey alternative was rewritten to `bearer`, so a scopeless one (`{apiKeyHeader: []}`) admitted any valid FAT at the function, and `--prepare` warned about it. Such an alternative is now dropped; alone, it fails generation.
 
 ### Status codes (#21, #23, #28)
 
@@ -62,9 +81,11 @@ These apply to every function whose spec declares security, at its next regenera
 - Security errors always get the generated answers above.
 - That includes a function whose operations all share a `default` response. ogen then generates `NewError` in your handler and passes security errors to it, not to the error handler. `main.go` wraps your handler so that security errors get the same 401, 403 or 503 (with `Retry-After`) and the same generic body, and never reach your `NewError`. Every other error, such as a body that fails to decode or an error your operation returns, still goes to your `NewError` unchanged. It must set a status code: ogen answers 0 as 200.
 
-### Claims and logs (#26, #30)
+### Claims and logs (#25, #26, #30)
 
-- Read the verified token's claims with `ctx.Value(UserContextKey).(jwt.MapClaims)`, and the raw token, to exchange it, with `RequestTokenFromContext(ctx)`.
+- Read the verified token's claims with `ctx.Value(UserContextKey).(jwt.MapClaims)`. They are set only when a non-empty alternative admitted the call: the caller is entitled.
+- `ctx.Value(VerifiedTokenContextKey).(jwt.MapClaims)` holds the claims of any token that verified, whether or not it satisfied an alternative: the caller is signed in. On `[{}, {bearer: [a]}]`, a valid token lacking `a` is admitted through `{}` with `VerifiedTokenContextKey` set and `UserContextKey` unset. With no token, or on an operation that verifies none (`{}` only, `security: []`), it is unset. Never authorize on it.
+- Read the raw token, to exchange it, with `RequestTokenFromContext(ctx)`.
 - The generated stubs no longer print the caller's claims. With `DEBUG=true`, the generated security logs claim names and binding keys, never their values. Don't log claim values in your handlers either: they carry PII.
 
 ### Codegen (#16, #20, #24)

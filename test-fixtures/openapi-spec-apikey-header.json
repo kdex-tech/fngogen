@@ -39,6 +39,16 @@
         "type": "apiKey",
         "in": "header",
         "name": "X-API-TOKEN"
+      },
+      "apiKeyQuery": {
+        "type": "apiKey",
+        "in": "query",
+        "name": "api_token"
+      },
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
       }
     }
   },
@@ -88,7 +98,19 @@
         },
         "security": [
           {
-            "apiKeyHeader": []
+            "bearer": [
+              "users:write"
+            ]
+          },
+          {
+            "apiKeyHeader": [
+              "users:write"
+            ]
+          },
+          {
+            "apiKeyQuery": [
+              "users:write"
+            ]
           }
         ],
         "summary": "gen-v1-users-id-put",

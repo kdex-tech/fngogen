@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -32,13 +30,21 @@ func TestBearerOnlySecurity(t *testing.T) {
 		want string // expected put security
 	}{
 		{"merged and deduped in sorted scheme order",
-			op(`[{"oauth2":["b","a"],"apiKeyHeader":["a","c"]}]`), `[{"bearer":["a","c","b"]}]`},
+			op(`[{"oauth2":["b","a"],"bearer":["a","c"]}]`), `[{"bearer":["a","c","b"]}]`},
 		{"alternatives stay separate",
 			op(`[{"bearer":["a"]},{"bearer":["b","c"]}]`), `[{"bearer":["a"]},{"bearer":["b","c"]}]`},
+		{"oauth2 strings kept as bearer strings",
+			op(`[{"oauth2":["x"]}]`), `[{"bearer":["x"]}]`},
 		{"empty alternative stays empty",
-			op(`[{},{"oidc":["x"]}]`), `[{},{"bearer":["x"]}]`},
-		{"scheme without strings",
-			op(`[{"apiKeyCookie":[]}]`), `[{"bearer":[]}]`},
+			op(`[{},{"oauth2":["x"]}]`), `[{},{"bearer":["x"]}]`},
+		{"bearer without strings",
+			op(`[{"bearer":[]}]`), `[{"bearer":[]}]`},
+		{"apiKey alternatives dropped: the knowdb shape",
+			op(`[{"bearer":["x"]},{"apiKeyHeader":["x"]},{"apiKeyQuery":["x"]}]`), `[{"bearer":["x"]}]`},
+		{"scopeless apiKey alternative dropped, not widened to any FAT",
+			op(`[{"apiKeyCookie":[]},{"bearer":["x"]}]`), `[{"bearer":["x"]}]`},
+		{"apiKey beside {} leaves {}",
+			op(`[{},{"apiKeyHeader":[]},{"oauth2":["y"]}]`), `[{},{"bearer":["y"]}]`},
 		{"schemes reduced to canonical",
 			`{"components":{"securitySchemes":{"jwt":{"type":"http","scheme":"bearer"},"apiKeyHeader":{"type":"apiKey","in":"header","name":"X"}}},"paths":{"/x":{"put":{"security":[{"jwt":["a"]}]}}}}`,
 			`[{"bearer":["a"]}]`},
@@ -111,7 +117,7 @@ func TestUnionAlternative(t *testing.T) {
 
 func TestPrepareSpec_BearerOnlyCanonicalIsUnchanged(t *testing.T) {
 	spec := []byte(`{"components":{"securitySchemes":` + canonicalSchemes + `},"paths":{"/x":{"get":{"security":[{"bearer":["a"]}]}}}}`)
-	out, changed, err := prepareSpec(spec, io.Discard)
+	out, changed, err := prepareSpec(spec)
 	if err != nil || changed || string(out) != string(spec) {
 		t.Errorf("changed=%v err=%v out=%s", changed, err, out)
 	}
@@ -119,7 +125,7 @@ func TestPrepareSpec_BearerOnlyCanonicalIsUnchanged(t *testing.T) {
 
 func TestPrepareSpec_RewritesSecurity(t *testing.T) {
 	spec := []byte(`{"paths":{"/x":{"get":{"security":[{"oauth2":["a"]}]}}}}`)
-	out, changed, err := prepareSpec(spec, io.Discard)
+	out, changed, err := prepareSpec(spec)
 	if err != nil || !changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
 	}
@@ -154,7 +160,7 @@ func TestBearerOnlySecurity_RejectsMalformed(t *testing.T) {
 }
 
 func TestPrepareSpec_RejectsMalformedSecurity(t *testing.T) {
-	_, _, err := prepareSpec([]byte(`{"paths":{"/x":{"get":{"security":[{"oauth2":"users:write"}]}}}}`), io.Discard)
+	_, _, err := prepareSpec([]byte(`{"paths":{"/x":{"get":{"security":[{"oauth2":"users:write"}]}}}}`))
 	if err == nil || !strings.Contains(err.Error(), "GET /x") {
 		t.Errorf("err = %v, want an error naming GET /x", err)
 	}
@@ -186,52 +192,86 @@ var unseenPathShapes = map[string]string{
 // into would keep its declared schemes; generation must fail naming the shape.
 func TestPrepareSpec_RejectsUnseenPathShapes(t *testing.T) {
 	for shape, item := range unseenPathShapes {
-		_, _, err := prepareSpec([]byte(`{"paths":{"/x":`+item+`}}`), io.Discard)
+		_, _, err := prepareSpec([]byte(`{"paths":{"/x":` + item + `}}`))
 		if err == nil || !strings.Contains(err.Error(), shape) || !strings.Contains(err.Error(), "/x") {
 			t.Errorf("%s: err = %v, want an error naming %q and /x", shape, err, shape)
 		}
 	}
 }
 
-// TestPrepareSpec_WarnsScopelessNonBearerAlternative: an alternative declared
-// only under non-bearer schemes with no strings unions to [], which the
-// function reads as "any valid FAT". That is legal (knowdb declares such
-// specs), but rarely what an apiKey author meant, so --prepare says so per
-// operation, on stderr, without failing.
-func TestPrepareSpec_WarnsScopelessNonBearerAlternative(t *testing.T) {
-	const warning = `: an alternative with no requirement strings under non-bearer schemes becomes "any valid FAT" at the function`
-	for _, tc := range []struct {
-		name string
-		spec string
-		want []string // the METHOD PATH of each expected warning
-	}{
-		{"apiKey without strings",
-			`{"paths":{"/x":{"put":{"security":[{"apiKeyHeader":[]}]}}}}`, []string{"PUT /x"}},
-		{"two non-bearer schemes, no strings",
-			`{"paths":{"/x":{"put":{"security":[{"apiKeyHeader":[],"apiKeyQuery":[]}]}}}}`, []string{"PUT /x"}},
-		{"inherited from top-level",
-			`{"security":[{"apiKeyQuery":[]}],"paths":{"/a":{"get":{}},"/b":{"get":{"security":[]}}}}`, []string{"GET /a"}},
-		{"bearer without strings is explicit",
-			`{"paths":{"/x":{"put":{"security":[{"bearer":[]}]}}}}`, nil},
-		{"bearer alongside",
-			`{"paths":{"/x":{"put":{"security":[{"bearer":[],"apiKeyHeader":[]}]}}}}`, nil},
-		{"non-bearer with strings",
-			`{"paths":{"/x":{"put":{"security":[{"oauth2":["a"],"apiKeyHeader":[]}]}}}}`, nil},
-		{"empty alternative",
-			`{"paths":{"/x":{"put":{"security":[{}]}}}}`, nil},
-	} {
+// schemeRuleRejections are the security declarations generation refuses, the
+// same three rules nexus-manager's KDexFunction admission applies, with the
+// text each error must carry. top is the top-level security ("" for none); op
+// is the security member of PUT /v1/x/{id} ("" for none). See
+// kdex-tech/fngogen#25.
+var schemeRuleRejections = []struct {
+	name, top, op string
+	want          []string
+}{
+	{"oidc", "", `"security":[{"oidc":["x"]}]`,
+		[]string{`PUT /v1/x/{id} security[0]: scheme "oidc" is not supported: a function only receives FATs; use bearer or oauth2`}},
+	{"openIdConnect beside bearer", "", `"security":[{"bearer":["a"]},{"openIdConnect":["x"]}]`,
+		[]string{`PUT /v1/x/{id} security[1]: scheme "openIdConnect" is not supported`}},
+	{"oidc on an optional-auth operation", "", `"security":[{},{"oidc":[]}]`,
+		[]string{`PUT /v1/x/{id} security[1]: scheme "oidc" is not supported`}},
+	{"oidc beside an apiKey", "", `"security":[{"bearer":["a"]},{"apiKeyHeader":[],"oidc":[]}]`,
+		[]string{`PUT /v1/x/{id} security[1]: scheme "oidc" is not supported`}},
+	{"oidc at the top level, inherited by nothing", `[{"oidc":["x"]}]`, `"security":[]`,
+		[]string{`top-level security[0]: scheme "oidc" is not supported`}},
+	{"apiKey only", "", `"security":[{"apiKeyHeader":[]}]`,
+		[]string{`PUT /v1/x/{id}: every security alternative requires an apiKey scheme, which nothing can satisfy at the gate; add a bearer or oauth2 alternative (an apiKey scheme only marks that the function also accepts API keys)`}},
+	{"apiKey only, two alternatives", "", `"security":[{"apiKeyHeader":["x"]},{"apiKeyQuery":["x"]}]`,
+		[]string{`PUT /v1/x/{id}: every security alternative requires an apiKey scheme`}},
+	{"apiKey only, inherited from the top level", `[{"apiKeyCookie":[]}]`, "",
+		[]string{`PUT /v1/x/{id}: every security alternative requires an apiKey scheme`}},
+	{"apiKey mixed with bearer", "", `"security":[{"apiKeyHeader":[],"bearer":["x"]}]`,
+		[]string{`PUT /v1/x/{id} security[0]: alternative mixes apiKeyHeader with bearer, which can never be satisfied at the gate; use separate alternatives, e.g. [{bearer: [...]}, {apiKeyHeader: [...]}]`}},
+	{"apiKey mixed with oauth2", "", `"security":[{"bearer":["x"]},{"oauth2":["x"],"apiKeyQuery":["x"]}]`,
+		[]string{`PUT /v1/x/{id} security[1]: alternative mixes apiKeyQuery with oauth2`, "use separate alternatives"}},
+	{"apiKey mixed at the top level, inherited by nothing", `[{"apiKeyHeader":[],"bearer":[]}]`, `"security":[]`,
+		[]string{`top-level security[0]: alternative mixes apiKeyHeader with bearer`}},
+}
+
+// TestPrepareSpec_SchemeRules is kdex-tech/fngogen#25: --prepare refuses an
+// oidc scheme, an operation only API keys could satisfy, and an alternative
+// mixing an API key with bearer or oauth2, naming where. Defence in depth:
+// admission refuses the same specs first.
+func TestPrepareSpec_SchemeRules(t *testing.T) {
+	for _, tc := range schemeRuleRejections {
 		t.Run(tc.name, func(t *testing.T) {
-			var stderr bytes.Buffer
-			if _, _, err := prepareSpec([]byte(tc.spec), &stderr); err != nil {
-				t.Fatal(err)
+			spec := `{"paths":{"/v1/x/{id}":{"put":{` + tc.op + `}}}`
+			if tc.top != "" {
+				spec += `,"security":` + tc.top
 			}
-			want := ""
-			for _, op := range tc.want {
-				want += "warning: " + op + warning + "\n"
+			_, _, err := prepareSpec([]byte(spec + `}`))
+			if err == nil {
+				t.Fatalf("no error for top %s op %s", tc.top, tc.op)
 			}
-			if stderr.String() != want {
-				t.Errorf("stderr = %q, want %q", stderr.String(), want)
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("err = %v, want it to contain %q", err, w)
+				}
 			}
 		})
+	}
+}
+
+// TestRun_RefusesOIDCFixture: run --prepare fails on the openIdConnect
+// fixture, naming the scheme, and leaves the spec as it was.
+func TestRun_RefusesOIDCFixture(t *testing.T) {
+	spec, err := os.ReadFile(filepath.Join(fixturesDir, "openapi-spec-openIdConnect.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "openapi-spec.json")
+	if err := os.WriteFile(path, spec, 0644); err != nil {
+		t.Fatal(err)
+	}
+	err = run([]string{"--prepare", "--spec", path})
+	if err == nil || !strings.Contains(err.Error(), `GET /v1/users/{id} security[0]: scheme "openIdConnect" is not supported`) {
+		t.Errorf("err = %v, want the openIdConnect refusal", err)
+	}
+	if out, _ := os.ReadFile(path); string(out) != string(spec) {
+		t.Errorf("spec rewritten: %s", out)
 	}
 }

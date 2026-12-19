@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"mime"
 	"os"
@@ -22,12 +21,12 @@ const eventStreamMediaType = "text/event-stream"
 // prepareSpec first marks every text/event-stream response media type with
 // x-ogen-raw-response: true, so a spec that declares server-sent events
 // generates a handler that can actually stream, then rewrites security to
-// bearer-only (see bearerOnlySecurity). An explicit x-ogen-raw-response on the
-// media type is left as the author set it. When nothing needed marking or
-// rewriting, the input is returned unchanged (byte-for-byte), so the step is
-// invisible to every function that neither streams nor declares a non-bearer
-// scheme. Each scopelessNonBearerWarnings line is written to warnings, prefixed
-// "warning: ", once the spec is prepared.
+// what the function checks, under the one bearer scheme (see
+// bearerOnlySecurity), refusing the declarations admission refuses. An
+// explicit x-ogen-raw-response on the media type is left as the author set
+// it. When nothing needed marking or rewriting, the input is returned
+// unchanged (byte-for-byte), so the step is invisible to every function that
+// neither streams nor declares a non-bearer scheme.
 //
 // WORKAROUND for ogen, which runs at @latest (v1.24.0 as of 2026-10-01):
 //   - a typed text/event-stream response fails server generation with
@@ -39,7 +38,7 @@ const eventStreamMediaType = "text/event-stream"
 //
 // Delete this step once ogen ships typed SSE server encoding (#1742) whose
 // encoder flushes per event. See kdex-tech/fngogen#9.
-func prepareSpec(spec []byte, warnings io.Writer) ([]byte, bool, error) {
+func prepareSpec(spec []byte) ([]byte, bool, error) {
 	doc, err := decodeSpec(spec)
 	if err != nil {
 		return nil, false, err
@@ -69,19 +68,11 @@ func prepareSpec(spec []byte, warnings io.Writer) ([]byte, bool, error) {
 		}
 	}
 
-	// Before the rewrite, which erases the scheme names the warnings read.
-	warned, err := scopelessNonBearerWarnings(doc)
-	if err != nil {
-		return nil, false, err
-	}
 	secChanged, err := bearerOnlySecurity(doc)
 	if err != nil {
 		return nil, false, err
 	}
 	changed = secChanged || changed
-	for _, w := range warned {
-		_, _ = fmt.Fprintf(warnings, "warning: %s\n", w)
-	}
 
 	if !changed {
 		return spec, false, nil
@@ -156,7 +147,7 @@ func prepareSpecFile(path string) error {
 	if err != nil {
 		return err
 	}
-	out, changed, err := prepareSpec(spec, os.Stderr)
+	out, changed, err := prepareSpec(spec)
 	if err != nil || !changed {
 		return err
 	}

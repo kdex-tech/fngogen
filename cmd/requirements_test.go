@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"io"
 	"os"
 	"reflect"
 	"strings"
@@ -37,8 +36,8 @@ func TestOperationRequirements_KeepsAlternativesSeparate(t *testing.T) {
 }
 
 func TestOperationRequirements_UnionsSchemes(t *testing.T) {
-	got := mustReqs(t, reqSpec(t, "", `"security":[{"oauth2":["a"],"apiKeyHeader":["a"]}]`))
-	want := map[string][][]string{"PUT /v1/x/{id}": {{"a"}}}
+	got := mustReqs(t, reqSpec(t, "", `"security":[{"oauth2":["a"],"bearer":["b","a"]}]`))
+	want := map[string][][]string{"PUT /v1/x/{id}": {{"b", "a"}}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
@@ -67,7 +66,7 @@ func TestOperationRequirements_TopLevelInheritance(t *testing.T) {
 }
 
 func TestOperationRequirements_AuthenticatedOnly(t *testing.T) {
-	got := mustReqs(t, reqSpec(t, "", `"security":[{"apiKeyQuery":[]}]`))
+	got := mustReqs(t, reqSpec(t, "", `"security":[{"bearer":[]}]`))
 	want := map[string][][]string{"PUT /v1/x/{id}": {{}}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
@@ -82,7 +81,7 @@ func TestOperationRequirements_PreparedEqualsUnprepared(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, _, err := prepareSpec(raw, io.Discard)
+	prepared, _, err := prepareSpec(raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,16 +132,23 @@ func TestOperationRequirements_RejectsMalformed(t *testing.T) {
 // kdex-fnnodejsgen (src/parse.test.ts): both generators must
 // turn each declared security into the same alternatives. Where they differ by
 // design, fnnodejsgen keeps {} as a last alternative and this table drops it:
-// here ogen admits the empty alternative on its own.
+// here ogen admits the empty alternative on its own. An alternative holding an
+// apiKey scheme is dropped (the key only tells the proxy to accept API keys),
+// and bearer and oauth2 strings are both checked against the FAT's
+// entitlements. See kdex-tech/fngogen#25.
 func TestOperationRequirements_Conformance(t *testing.T) {
 	for _, tc := range []struct {
 		security string
 		want     [][]string // nil: no entry, the operation has no security
 	}{
-		{`[{"oauth2":["b","a"],"apiKeyHeader":["a","c"]}]`, [][]string{{"a", "c", "b"}}},
+		{`[{"oauth2":["b","a"],"bearer":["a","c"]}]`, [][]string{{"a", "c", "b"}}},
 		{`[{"bearer":["a"]},{"bearer":["b","c"]}]`, [][]string{{"a"}, {"b", "c"}}},
-		{`[{},{"oidc":["x"]}]`, [][]string{{"x"}}},
-		{`[{"apiKeyCookie":[]}]`, [][]string{{}}},
+		{`[{},{"oauth2":["x"]}]`, [][]string{{"x"}}},
+		{`[{"oauth2":["x"]}]`, [][]string{{"x"}}},
+		{`[{"bearer":[]}]`, [][]string{{}}},
+		{`[{"bearer":["x"]},{"apiKeyHeader":["x"]},{"apiKeyQuery":["x"]}]`, [][]string{{"x"}}},
+		{`[{"apiKeyCookie":[]},{"bearer":["x"]}]`, [][]string{{"x"}}},
+		{`[{},{"apiKeyHeader":[]}]`, nil},
 		{`[]`, nil},
 	} {
 		got := mustReqs(t, reqSpec(t, "", `"security":`+tc.security))
@@ -161,6 +167,25 @@ func TestOperationRequirements_Conformance(t *testing.T) {
 	// lets the call through when the bearer handler skips.
 	if got := mustReqs(t, reqSpec(t, "", `"security":[{}]`)); len(got) != 0 {
 		t.Errorf("[{}]: got %v, want no entry", got)
+	}
+}
+
+// TestOperationRequirements_SchemeRules is kdex-tech/fngogen#25: the table
+// refuses what --prepare refuses, with the same text, so a spec generated
+// without --prepare cannot slip an oidc or apiKey-only requirement through.
+func TestOperationRequirements_SchemeRules(t *testing.T) {
+	for _, tc := range schemeRuleRejections {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := operationRequirements(reqSpec(t, tc.top, tc.op))
+			if err == nil {
+				t.Fatalf("no error, table %v", got)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(err.Error(), w) {
+					t.Errorf("err = %v, want it to contain %q", err, w)
+				}
+			}
+		})
 	}
 }
 

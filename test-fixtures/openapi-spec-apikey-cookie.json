@@ -39,6 +39,11 @@
         "type": "apiKey",
         "in": "cookie",
         "name": "X-API-TOKEN"
+      },
+      "bearer": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "JWT"
       }
     }
   },
@@ -89,6 +94,11 @@
         "security": [
           {
             "apiKeyCookie": []
+          },
+          {
+            "bearer": [
+              "users:write"
+            ]
           }
         ],
         "summary": "gen-v1-users-id-put",

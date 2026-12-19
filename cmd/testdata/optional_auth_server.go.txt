@@ -17,7 +17,8 @@ type claimsReporter struct{ *defaultHandler }
 
 func (claimsReporter) GenV1UsersIDPut(ctx context.Context, _ api.OptUser, _ api.GenV1UsersIDPutParams) (*api.User, error) {
 	_, has := ctx.Value(UserContextKey).(jwt.MapClaims)
-	return nil, fmt.Errorf("claims=%v", has)
+	verified, ok := ctx.Value(VerifiedTokenContextKey).(jwt.MapClaims)
+	return nil, fmt.Errorf("claims=%v verified=%v sub=%v", has, ok, verified["sub"])
 }
 
 func startClaimsReporter(t *testing.T) string {
