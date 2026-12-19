@@ -1,0 +1,29 @@
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+// TestJWKSFailureLogThrottle: while the JWKS keeps failing to load, the
+// loader logs the first failure, then at most one line per
+// jwksFailureLogEvery, saying how many failures it left out.
+func TestJWKSFailureLogThrottle(t *testing.T) {
+	start := time.Unix(1_000_000, 0)
+	l := failureLog{last: start} // NewSecurity logged the first failure
+	for i := 1; i <= 10; i++ {
+		if ok, _ := l.due(start.Add(time.Duration(i) * 25 * time.Second)); ok {
+			t.Fatalf("failure %d, %s after the first: logged, want it left out", i, time.Duration(i)*25*time.Second)
+		}
+	}
+	ok, skipped := l.due(start.Add(jwksFailureLogEvery))
+	if !ok || skipped != 10 {
+		t.Fatalf("failure at %s: due=%v skipped=%d, want logged with 10 left out", jwksFailureLogEvery, ok, skipped)
+	}
+	if ok, _ := l.due(start.Add(jwksFailureLogEvery + time.Second)); ok {
+		t.Fatal("failure a second after a logged one: logged, want it left out")
+	}
+	if jwksFailureLogEvery != 5*time.Minute {
+		t.Errorf("jwksFailureLogEvery = %s, want 5m", jwksFailureLogEvery)
+	}
+}

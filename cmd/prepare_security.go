@@ -5,7 +5,6 @@ import (
 	"maps"
 	"reflect"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -27,33 +26,55 @@ var apiKeySchemeNames = []string{"apiKeyCookie", "apiKeyHeader", "apiKeyQuery"}
 // function ever presents an OpenID Connect token.
 var oidcSchemeNames = []string{"oidc", "openIdConnect"}
 
+// location names where a security block sits, for error messages: topLevel,
+// or an operation's "METHOD /path" key.
+type location string
+
+// topLevel is the location of the spec's top-level security.
+const topLevel location = "top-level"
+
+// security is how an error names the block itself: "top-level security", or
+// "security of METHOD /path".
+func (l location) security() string {
+	if l == topLevel {
+		return "top-level security"
+	}
+	return "security of " + string(l)
+}
+
+// alternative is one security requirement object, checked and typed: each
+// scheme name's strings, never a nil list.
+type alternative map[string][]string
+
 // functionAlternatives applies the scheme model to sec, the security
-// alternatives found at where ("top-level security" or "security of METHOD
-// /path"), and returns those the function checks, in declaration order: {}
-// stays, an alternative holding an apiKey scheme is dropped, a bearer or
-// oauth2 one is kept. It refuses, naming the location and the alternative's
-// index, an oidc (or openIdConnect) scheme, any scheme name other than
-// bearer, oauth2 and the three apiKey ones (the gate fills no other slot, so
-// reading one as bearer would admit what the gate refuses), and an
-// alternative that mixes an apiKey scheme with bearer or oauth2. For an
-// operation's effective security (operation true) it also refuses a
+// alternatives found at loc, and returns those the function checks, in
+// declaration order: {} stays, an alternative holding an apiKey scheme is
+// dropped, a bearer or oauth2 one is kept. It refuses, naming the location
+// and the alternative's index, an oidc (or openIdConnect) scheme, any scheme
+// name other than bearer, oauth2 and the three apiKey ones (the gate fills no
+// other slot, so reading one as bearer would admit what the gate refuses),
+// and an alternative that mixes an apiKey scheme with bearer or oauth2. For
+// an operation's effective security (operation true) it also refuses a
 // non-empty sec left with no alternative, which nothing could satisfy.
-// nexus-manager's KDexFunction admission applies the same rules; after the
-// location ("METHOD /path" or "top-level" here,
+//
+// The checks run in nexus-manager's order (checkOperationSecurity), so a spec
+// breaking several rules gets the same first error from both: one
+// alternative at a time, its scheme values (see typedAlternative), then its
+// names in sorted order, then the mixed check; the every-alternative-apiKey
+// check last. securityOf has checked the whole array's shape before. After
+// the location ("METHOD /path" or "top-level" here,
 // "spec.api.paths[/path].method" there) the messages are word for word the
 // same. This is defence in depth. A malformed scheme value is an error even
 // in an alternative that is dropped. See kdex-tech/fngogen#25.
-func functionAlternatives(sec []any, where string, operation bool) ([]map[string]any, error) {
-	loc := strings.TrimSuffix(strings.TrimPrefix(where, "security of "), " security")
-	kept := []map[string]any{}
-	for i, a := range sec {
-		alt := a.(map[string]any)
-		if _, err := unionAlternative(alt); err != nil {
-			return nil, fmt.Errorf("%s: %w", where, err)
+func functionAlternatives(loc location, sec []map[string]any, operation bool) ([]alternative, error) {
+	kept := []alternative{}
+	for i, raw := range sec {
+		alt, err := typedAlternative(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", loc.security(), err)
 		}
-		names := slices.Sorted(maps.Keys(alt))
 		var apiKey, checked string
-		for _, name := range names {
+		for _, name := range slices.Sorted(maps.Keys(alt)) {
 			switch {
 			case slices.Contains(oidcSchemeNames, name):
 				return nil, fmt.Errorf("%s security[%d]: scheme %q is not supported: a function only receives FATs; use bearer or oauth2", loc, i, name)
@@ -82,27 +103,64 @@ func functionAlternatives(sec []any, where string, operation bool) ([]map[string
 	return kept, nil
 }
 
-// checkSecurity applies functionAlternatives to the top-level security and to
-// every operation's effective security, so an error names the operation an
-// unsatisfiable inherited requirement would guard. It returns the top-level
-// alternatives.
-func checkSecurity(doc map[string]any) ([]any, error) {
-	top, _, err := securityOf(doc, "top-level security")
+// securityModel is what one walk over a spec's security found, for both
+// bearerOnlySecurity (--prepare) and operationRequirements: every block
+// checked, and the alternatives the function checks.
+type securityModel struct {
+	// topPresent is whether the spec has a top-level security (not absent,
+	// not null); top is its kept alternatives.
+	topPresent bool
+	top        []alternative
+	// ops is every operation, in eachOperation's order.
+	ops []operationSecurity
+}
+
+// operationSecurity is one operation's part of a securityModel.
+type operationSecurity struct {
+	// key is the operation's "METHOD /path".
+	key string
+	// op is the operation object itself, for the rewrite.
+	op map[string]any
+	// own is whether the operation has its own security (not absent, not
+	// null); otherwise it inherits the top-level one.
+	own bool
+	// kept is the kept alternatives of its effective security.
+	kept []alternative
+}
+
+// checkSecurity walks the spec's security once: the top-level block (see
+// securityOf and functionAlternatives), then every operation's effective
+// security, so an error names the operation an unsatisfiable inherited
+// requirement would guard. A path item it cannot see into is an error (see
+// eachOperation).
+func checkSecurity(doc map[string]any) (*securityModel, error) {
+	top, present, err := securityOf(doc, topLevel)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := functionAlternatives(top, "top-level security", false); err != nil {
+	m := &securityModel{topPresent: present}
+	if m.top, err = functionAlternatives(topLevel, top, false); err != nil {
 		return nil, err
 	}
 	err = eachOperation(doc, func(key string, op map[string]any) error {
-		sec, err := effectiveSecurity(top, op, key)
+		sec, own, err := securityOf(op, location(key))
 		if err != nil {
 			return err
 		}
-		_, err = functionAlternatives(sec, "security of "+key, true)
-		return err
+		if !own {
+			sec = top
+		}
+		kept, err := functionAlternatives(location(key), sec, true)
+		if err != nil {
+			return err
+		}
+		m.ops = append(m.ops, operationSecurity{key: key, op: op, own: own, kept: kept})
+		return nil
 	})
-	return top, err
+	if err != nil {
+		return nil, err
+	}
+	return m, nil
 }
 
 // bearerOnlySecurity rewrites every security alternative of the spec (the
@@ -120,51 +178,40 @@ func checkSecurity(doc map[string]any) ([]any, error) {
 // is an error (see securityOf), as is a path item it cannot see into (see
 // eachOperation).
 func bearerOnlySecurity(doc map[string]any) (bool, error) {
-	if _, err := checkSecurity(doc); err != nil {
+	m, err := checkSecurity(doc)
+	if err != nil {
 		return false, err
 	}
 	changed := false
 	used := false
-	rewrite := func(holder map[string]any, where string) error {
-		sec, present, err := securityOf(holder, where)
-		if err != nil || !present {
-			return err
-		}
-		kept, err := functionAlternatives(sec, where, false)
-		if err != nil {
-			return err
-		}
+	rewrite := func(holder map[string]any, kept []alternative) {
 		out := make([]any, len(kept))
 		for i, alt := range kept {
 			if len(alt) == 0 {
-				out[i] = alt
+				out[i] = map[string]any{}
 				continue
 			}
 			used = true
-			scopes, err := unionAlternative(alt)
-			if err != nil {
-				return fmt.Errorf("%s: %w", where, err)
-			}
+			scopes := alt.union()
 			list := make([]any, len(scopes))
 			for j, s := range scopes {
 				list[j] = s
 			}
 			out[i] = map[string]any{bearerSchemeName: list}
 		}
-		if !reflect.DeepEqual(sec, out) {
+		if !reflect.DeepEqual(holder["security"], out) {
 			holder["security"] = out
 			changed = true
 		}
-		return nil
 	}
 
-	if err := rewrite(doc, "top-level security"); err != nil {
-		return false, err
+	if m.topPresent {
+		rewrite(doc, m.top)
 	}
-	if err := eachOperation(doc, func(key string, op map[string]any) error {
-		return rewrite(op, "security of "+key)
-	}); err != nil {
-		return false, err
+	for _, o := range m.ops {
+		if o.own {
+			rewrite(o.op, o.kept)
+		}
 	}
 
 	if !used {
@@ -219,73 +266,70 @@ func eachOperation(doc map[string]any, fn func(key string, op map[string]any) er
 	return nil
 }
 
-// effectiveSecurity returns the alternatives guarding the operation at key:
-// its own, else the top-level ones when it has no security key or a null one,
-// as ogen reads them.
-func effectiveSecurity(top []any, op map[string]any, key string) ([]any, error) {
-	own, present, err := securityOf(op, "security of "+key)
-	if err != nil {
-		return nil, err
-	}
-	if present {
-		return own, nil
-	}
-	return top, nil
-}
-
 // securityOf returns holder's security alternatives (the spec's top-level
-// security, or an operation's), each a map[string]any. present is false when
-// the key is absent or JSON null, which ogen reads alike: the operation
-// inherits the top-level security. Any other value that is not an array of
-// objects is an error naming where: ogen rejects such a spec, and skipping the
-// value here would drop the requirement it meant to state.
-func securityOf(holder map[string]any, where string) (alts []any, present bool, err error) {
+// security, at topLevel, or an operation's), each an object. present is
+// false when the key is absent or JSON null, which ogen reads alike: the
+// operation inherits the top-level security. Any other value that is not an
+// array of objects is an error naming loc: ogen rejects such a spec, and
+// skipping the value here would drop the requirement it meant to state.
+func securityOf(holder map[string]any, loc location) (alts []map[string]any, present bool, err error) {
 	raw, ok := holder["security"]
 	if !ok || raw == nil {
 		return nil, false, nil
 	}
 	sec, ok := raw.([]any)
 	if !ok {
-		return nil, false, fmt.Errorf("%s: want an array of requirement objects, got %T", where, raw)
+		return nil, false, fmt.Errorf("%s: want an array of requirement objects, got %T", loc.security(), raw)
 	}
+	alts = make([]map[string]any, len(sec))
 	for i, a := range sec {
-		if _, ok := a.(map[string]any); !ok {
-			return nil, false, fmt.Errorf("%s: alternative %d: want an object, got %T", where, i, a)
+		alt, ok := a.(map[string]any)
+		if !ok {
+			return nil, false, fmt.Errorf("%s: alternative %d: want an object, got %T", loc.security(), i, a)
 		}
+		alts[i] = alt
 	}
-	return sec, true, nil
+	return alts, true, nil
 }
 
-// unionAlternative flattens one security alternative into a single string
-// list: the strings of each scheme in sorted scheme-name order (map order is
-// random, the output must be stable), first occurrence kept, duplicates
-// dropped. It never returns a nil list. A scheme value that is not an array of
-// strings is an error: read leniently, {"oauth2": "users:write"} would become
-// a requirement any valid token satisfies.
-func unionAlternative(alt map[string]any) ([]string, error) {
-	names := make([]string, 0, len(alt))
-	for name := range alt {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	out := []string{}
-	seen := map[string]bool{}
-	for _, name := range names {
-		list, ok := alt[name].([]any)
+// typedAlternative checks one security alternative's scheme values, in
+// sorted scheme-name order, and returns it typed. A scheme value that is not
+// an array of strings is an error: read leniently, {"oauth2": "users:write"}
+// would become a requirement any valid token satisfies.
+func typedAlternative(raw map[string]any) (alternative, error) {
+	alt := make(alternative, len(raw))
+	for _, name := range slices.Sorted(maps.Keys(raw)) {
+		list, ok := raw[name].([]any)
 		if !ok {
-			return nil, fmt.Errorf("security scheme %q: want an array of strings, got %T", name, alt[name])
+			return nil, fmt.Errorf("security scheme %q: want an array of strings, got %T", name, raw[name])
 		}
-		for _, v := range list {
+		strs := make([]string, len(list))
+		for i, v := range list {
 			s, ok := v.(string)
 			if !ok {
 				return nil, fmt.Errorf("security scheme %q: want an array of strings, got an element of %T", name, v)
 			}
+			strs[i] = s
+		}
+		alt[name] = strs
+	}
+	return alt, nil
+}
+
+// union flattens the alternative into a single string list: the strings of
+// each scheme in sorted scheme-name order (map order is random, the output
+// must be stable), first occurrence kept, duplicates dropped. It never
+// returns a nil list.
+func (alt alternative) union() []string {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, name := range slices.Sorted(maps.Keys(alt)) {
+		for _, s := range alt[name] {
 			if !seen[s] {
 				seen[s] = true
 				out = append(out, s)
 			}
 		}
 	}
-	return out, nil
+	return out
 }

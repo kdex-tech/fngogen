@@ -110,8 +110,11 @@ func TestBearerOnlySecurity_AlreadyCanonical(t *testing.T) {
 }
 
 func TestUnionAlternative(t *testing.T) {
-	if got, err := unionAlternative(map[string]any{"a": []any{}}); err != nil || got == nil || len(got) != 0 {
-		t.Errorf("got %#v err %v, want empty non-nil", got, err)
+	if got := (alternative{"a": []string{}}).union(); got == nil || len(got) != 0 {
+		t.Errorf("got %#v, want empty non-nil", got)
+	}
+	if got := (alternative{"oauth2": {"b", "a"}, "bearer": {"a", "c"}}).union(); !reflect.DeepEqual(got, []string{"a", "c", "b"}) {
+		t.Errorf("got %v, want [a c b]: sorted scheme order, first occurrence kept", got)
 	}
 }
 
@@ -261,6 +264,49 @@ func TestPrepareSpec_SchemeRules(t *testing.T) {
 				if !strings.Contains(err.Error(), w) {
 					t.Errorf("err = %v, want it to contain %q", err, w)
 				}
+			}
+		})
+	}
+}
+
+// TestSchemeRules_CheckOrder pins the order the rules are checked in, which
+// nexus-manager's admission (checkOperationSecurity) follows too, so a spec
+// breaking several rules gets the same first error from both: the whole
+// array's shape; then, alternative by alternative, its scheme values in
+// sorted name order, its names in sorted order (oidc or unknown refused),
+// and the mixed check; last, the every-alternative-apiKey check. Each want is
+// the whole error. See kdex-tech/fngogen#25.
+func TestSchemeRules_CheckOrder(t *testing.T) {
+	const loc = `security of PUT /v1/x/{id}`
+	for _, tc := range []struct{ name, op, want string }{
+		{"array shape before any alternative's names", `[{"Bearer":[]},null]`,
+			loc + `: alternative 1: want an object, got <nil>`},
+		{"values before names, within an alternative", `[{"oidc":[],"zzz":"x"}]`,
+			loc + `: security scheme "zzz": want an array of strings, got string`},
+		{"one alternative at a time: names of 0 before values of 1", `[{"zzz":[]},{"bearer":"x"}]`,
+			`PUT /v1/x/{id} security[0]: scheme "zzz" is not supported; use bearer, oauth2, apiKeyCookie, apiKeyHeader or apiKeyQuery`},
+		{"one alternative at a time: mixed 0 before unknown 1", `[{"apiKeyHeader":[],"bearer":[]},{"zzz":[]}]`,
+			`PUT /v1/x/{id} security[0]: alternative mixes apiKeyHeader with bearer, which can never be satisfied at the gate; use separate alternatives, e.g. [{bearer: [...]}, {apiKeyHeader: [...]}]`},
+		{"names in sorted order: oidc before zzz", `[{"zzz":[],"oidc":[]}]`,
+			`PUT /v1/x/{id} security[0]: scheme "oidc" is not supported: a function only receives FATs; use bearer or oauth2`},
+		{"names in sorted order: Bearer before oidc", `[{"oidc":[],"Bearer":[]}]`,
+			`PUT /v1/x/{id} security[0]: scheme "Bearer" is not supported; use bearer, oauth2, apiKeyCookie, apiKeyHeader or apiKeyQuery`},
+		{"names before mixed", `[{"apiKeyHeader":[],"bearer":[],"oidc":[]}]`,
+			`PUT /v1/x/{id} security[0]: scheme "oidc" is not supported: a function only receives FATs; use bearer or oauth2`},
+		{"mixed before every-alternative-apiKey", `[{"apiKeyHeader":[]},{"apiKeyQuery":[],"oauth2":[]}]`,
+			`PUT /v1/x/{id} security[1]: alternative mixes apiKeyQuery with oauth2, which can never be satisfied at the gate; use separate alternatives, e.g. [{oauth2: [...]}, {apiKeyQuery: [...]}]`},
+		{"unknown before every-alternative-apiKey", `[{"apiKeyHeader":[]},{"zzz":[]}]`,
+			`PUT /v1/x/{id} security[1]: scheme "zzz" is not supported; use bearer, oauth2, apiKeyCookie, apiKeyHeader or apiKeyQuery`},
+		{"every-alternative-apiKey last", `[{"apiKeyHeader":[]},{"apiKeyQuery":["x"]}]`,
+			`PUT /v1/x/{id}: every security alternative requires an apiKey scheme, which nothing can satisfy at the gate; add a bearer or oauth2 alternative (an apiKey scheme only marks that the function also accepts API keys)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := `{"paths":{"/v1/x/{id}":{"put":{"security":` + tc.op + `}}}}`
+			if _, _, err := prepareSpec([]byte(spec)); err == nil || err.Error() != tc.want {
+				t.Errorf("--prepare: err = %v\nwant %s", err, tc.want)
+			}
+			if _, err := operationRequirements(mustDoc(t, spec)); err == nil || err.Error() != tc.want {
+				t.Errorf("requirement table: err = %v\nwant %s", err, tc.want)
 			}
 		})
 	}

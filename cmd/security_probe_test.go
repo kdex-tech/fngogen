@@ -129,6 +129,12 @@ func TestGenerate_BearerRetryAfterFollowsBackoff(t *testing.T) {
 func TestGenerate_JWKSBackoffJitter(t *testing.T) {
 	generateFixture(t, "openapi-spec-bearer.json")
 	runProbeFile(t, "jwks_jitter")
+	// A host down for a day must not cost a line per retry (about 2,900
+	// per replica at the 30s cap): the first failure, then one line per
+	// five minutes. See the quad-2 performance review.
+	t.Run("failure log throttled", func(t *testing.T) {
+		runProbeFile(t, "jwks_log_throttle")
+	})
 }
 
 // TestGenerate_BearerAuthLogIsQuoted: a refused token's verification detail

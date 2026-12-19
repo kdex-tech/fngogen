@@ -19,7 +19,7 @@ import (
 	"encoding/json"
 	"io"
 	"maps"
-	"math/rand"
+	"math/rand/v2"
 	"net/url"
 	"sort"
 	"strings"
@@ -444,9 +444,11 @@ func retryAfterSeconds(d time.Duration) string {
 // loadJWKS retries getJWKS with exponential backoff (1s, 2s, 4s, ... capped at
 // jwksRetryMax, each sleep jittered) until it succeeds, then publishes the
 // JWKS. Once it is built, keyfunc refreshes it in the background (see
-// getJWKS).
+// getJWKS). NewSecurity logged the first failure; a failed retry is logged
+// only when failureLog says so, and the recovery always is.
 func (s *security) loadJWKS(jwksURL string) {
 	backoff := jwksRetryMin
+	failures := failureLog{last: time.Now()}
 	for attempt := 2; ; attempt++ {
 		s.backoff.Store(int64(backoff))
 		time.Sleep(jitter(backoff))
@@ -459,15 +461,45 @@ func (s *security) loadJWKS(jwksURL string) {
 		if backoff *= 2; backoff > jwksRetryMax {
 			backoff = jwksRetryMax
 		}
-		log.Printf("JWKS fetch attempt %d from %s failed: %s - retrying in about %s", attempt, jwksURL, logSafe(err.Error()), backoff)
+		if due, skipped := failures.due(time.Now()); due {
+			log.Printf("JWKS fetch attempt %d from %s failed: %s - retrying in about %s (%d failed attempts not logged since the last line)", attempt, jwksURL, logSafe(err.Error()), backoff, skipped)
+		}
 	}
+}
+
+// jwksFailureLogEvery is the least time between two logged failures of
+// loadJWKS: a host down for a day would otherwise cost about 2,900 lines per
+// replica at jwksRetryMax.
+const jwksFailureLogEvery = 5 * time.Minute
+
+// failureLog throttles a retry loop's failure lines: last is when one was
+// last logged, skipped how many failures were left out since.
+type failureLog struct {
+	last    time.Time
+	skipped int
+}
+
+// due records a failure at now and reports whether to log it: when at least
+// jwksFailureLogEvery has passed since the last logged one. It then returns,
+// and resets, the count of failures left out in between.
+func (l *failureLog) due(now time.Time) (bool, int) {
+	if now.Sub(l.last) < jwksFailureLogEvery {
+		l.skipped++
+		return false, 0
+	}
+	skipped := l.skipped
+	l.last, l.skipped = now, 0
+	return true, skipped
 }
 
 // jitter is d plus or minus up to 25%, so the replicas of a function, and
 // every function of a host, don't retry in lockstep after the host restarts.
 func jitter(d time.Duration) time.Duration {
-	return d - d/4 + time.Duration(rand.Int63n(int64(d/2)+1))
+	return d - d/4 + rand.N(d/2+1)
 }
+
+// logSafeMax is the most bytes of one untrusted text logSafe logs.
+const logSafeMax = 256
 
 // logSafe makes text derived from a request or a fetched document safe to
 // log: quoted (%q), so a newline cannot forge a log line, and capped at
@@ -478,9 +510,6 @@ func logSafe(text string) string {
 	}
 	return strconv.Quote(text)
 }
-
-// logSafeMax is the most bytes of one untrusted text logSafe logs.
-const logSafeMax = 256
 
 // getJWKS fetches the JWKS once, and keeps it refreshed in the background.
 func getJWKS(jwksURL string) (*keyfunc.JWKS, error) {
