@@ -923,6 +923,32 @@ func TestEntryPoint_UsesTheModulesOgen(t *testing.T) {
 	assert.Equal(t, "v1.24.0", moduleVersion(t, root, "github.com/ogen-go/ogen"))
 }
 
+// TestEntryPoint_RuntimeMatchesTheGenerator is kdex-tech/fngogen#20: a module
+// that requires no ogen got the code of the pinned generator but `go mod
+// tidy` resolved the newest ogen runtime for it; ogen promises no
+// compatibility between the two. The runtime must be the generator's version.
+// fngogen is built pinning v1.25.0 here, so the newest release differs.
+func TestEntryPoint_RuntimeMatchesTheGenerator(t *testing.T) {
+	root := newEntryPointModule(t, "")
+	log, err := runEntryPointWith(t, root, "../test-fixtures/openapi-spec.json", "v1.25.0")
+	require.NoError(t, err, log)
+	gen, err := os.ReadFile(filepath.Join(root, "head", "generate.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(gen), "github.com/ogen-go/ogen/cmd/ogen@v1.25.0 ")
+	assert.Equal(t, "v1.25.0", moduleVersion(t, root, "github.com/ogen-go/ogen"))
+}
+
+// TestEntryPoint_GeneratesOffline is kdex-tech/fngogen#16 and #20 together: with
+// the image's pinned ogen binary and a warm module cache, codegen needs no
+// network, so it works in an air-gapped cluster. GOPROXY=off makes any
+// module lookup fail.
+func TestEntryPoint_GeneratesOffline(t *testing.T) {
+	root := newEntryPointModule(t, "")
+	log, err := runEntryPointWith(t, root, "../test-fixtures/openapi-spec.json", "", "GOPROXY=off", "GOFLAGS=-mod=mod")
+	require.NoError(t, err, log)
+	assert.Equal(t, ogenVersion, moduleVersion(t, root, "github.com/ogen-go/ogen"))
+}
+
 // TestOgenVersion_MatchesGoMod: fngogen's pinned ogen is recorded twice, as
 // the tool directive in go.mod (which Dependabot bumps, and the Dockerfile
 // installs) and as ogenVersion (which entry-point.sh reads through `fngogen
@@ -1028,15 +1054,28 @@ func runEntryPoint(t *testing.T, root, specPath string) string {
 // script's combined output and its error.
 func runEntryPointResult(t *testing.T, root, specPath string) (string, error) {
 	t.Helper()
+	return runEntryPointWith(t, root, specPath, "")
+}
+
+// runEntryPointWith is runEntryPointResult with fngogen built to pin ogenPin
+// instead of ogenVersion (no image binary is installed for it), and extra
+// environment for the script.
+func runEntryPointWith(t *testing.T, root, specPath, ogenPin string, env ...string) (string, error) {
+	t.Helper()
 	bin := t.TempDir()
 	build := exec.Command("go", "build", "-o", filepath.Join(bin, "fngogen"), ".")
+	if ogenPin != "" {
+		build.Args = append(build.Args[:2], "-ldflags", "-X main.ogenVersion="+ogenPin, "-o", filepath.Join(bin, "fngogen"), ".")
+	}
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build fngogen: %v\n%s", err, out)
 	}
 	// The image installs the pinned ogen as ogen-<version> (see Dockerfile).
-	build = exec.Command("go", "build", "-o", filepath.Join(bin, "ogen-"+ogenVersion), "github.com/ogen-go/ogen/cmd/ogen")
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build ogen: %v\n%s", err, out)
+	if ogenPin == "" {
+		build = exec.Command("go", "build", "-o", filepath.Join(bin, "ogen-"+ogenVersion), "github.com/ogen-go/ogen/cmd/ogen")
+		if out, err := build.CombinedOutput(); err != nil {
+			t.Fatalf("build ogen: %v\n%s", err, out)
+		}
 	}
 	spec, err := os.ReadFile(specPath)
 	require.NoError(t, err)
@@ -1049,6 +1088,7 @@ func runEntryPointResult(t *testing.T, root, specPath string) (string, error) {
 		"API_IMPORT_PATH=example.com/svc/head/api",
 		"FUNCTION_API_SPEC="+string(spec),
 	)
+	ep.Env = append(ep.Env, env...)
 	out, err := ep.CombinedOutput()
 	return string(out), err
 }

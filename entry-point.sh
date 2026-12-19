@@ -64,6 +64,7 @@ fngogen --prepare --spec openapi-spec.json
 # See kdex-tech/fngogen#16.
 OGEN_MODULE=github.com/ogen-go/ogen
 ogen_version="$(go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' "${OGEN_MODULE}" 2>/dev/null || true)"
+ogen_required="${ogen_version}"
 [ -n "${ogen_version}" ] || ogen_version="$(fngogen --ogen-version)"
 
 cat <<EOF > generate.go
@@ -81,6 +82,14 @@ else
 fi
 
 fngogen --spec openapi-spec.json ${API_IMPORT_PATH:+-api-import "$API_IMPORT_PATH"}
+
+# The function's ogen runtime is the generator's version: left to itself, `go
+# mod tidy` would resolve the newest ogen for a module that requires none, and
+# ogen promises no compatibility between its generated code and another
+# version's runtime. A module that already requires ogen was generated with
+# its own version above. From the module cache, this needs no network. See
+# kdex-tech/fngogen#20.
+[ -n "${ogen_required}" ] || go get "${OGEN_MODULE}@${ogen_version}"
 
 go mod tidy
 
