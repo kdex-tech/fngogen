@@ -823,24 +823,71 @@ func TestEntryPoint_SkipsRaiseForLocalReplace(t *testing.T) {
 }
 
 // TestEntryPoint_SkipsRaiseForVersionedReplace: a replace that names a
-// version below the floor is the author's pin too. `go get` would move the
+// version below the floor is the author's pin, and `go get` would move the
 // require line past the replace's left-hand version, so the replace stops
-// applying and a fork in its place is silently dropped (with no left-hand
-// version, it would instead leave the low version in force). entry-point.sh
-// leaves the module alone and names the replacement.
-func TestEntryPoint_SkipsRaiseForVersionedReplace(t *testing.T) {
+// applying and a fork in its place is silently dropped. entry-point.sh leaves
+// the module alone -- but the generated code needs the floor, so it fails with
+// a message naming the replacement rather than report a generation that won't
+// build as a success. See kdex-tech/fngogen#24.
+func TestEntryPoint_FailsForVersionedReplaceBelowFloor(t *testing.T) {
 	root := newEntryPointModule(t, "v0.6.0")
 	if out, err := inDir(root, "go", "mod", "edit", "-replace", entitlementsModule+"@v0.6.0="+entitlementsModule+"@v0.6.0").CombinedOutput(); err != nil {
 		t.Fatalf("go mod edit -replace: %v\n%s", err, out)
 	}
 
-	log := runEntryPoint(t, root, "../test-fixtures/openapi-spec-bearer.json")
+	log, err := runEntryPointResult(t, root, "../test-fixtures/openapi-spec-bearer.json")
+	require.Error(t, err, "entry-point.sh must fail:\n%s", log)
 	assert.Equal(t, "v0.6.0", entitlementsVersion(t, root), "the require line must not move")
-	out, err := inDir(root, "go", "list", "-m", "-f", "{{with .Replace}}{{.Path}}@{{.Version}}{{end}}", entitlementsModule).CombinedOutput()
-	require.NoError(t, err, string(out))
+	out, lerr := inDir(root, "go", "list", "-m", "-f", "{{with .Replace}}{{.Path}}@{{.Version}}{{end}}", entitlementsModule).CombinedOutput()
+	require.NoError(t, lerr, string(out))
 	assert.Equal(t, entitlementsModule+"@v0.6.0", strings.TrimSpace(string(out)), "the replace must still apply")
 	assert.Contains(t, log, "replaced by "+entitlementsModule+"@v0.6.0")
-	assert.Contains(t, log, "not raising "+entitlementsModule)
+	assert.Contains(t, log, "below the v0.7.0 floor")
+}
+
+// TestEntryPoint_FailsWhenVetFails is kdex-tech/fngogen#24: entry-point.sh
+// swallowed go vet's failures, so a generation that vet (or the compiler)
+// refuses was reported as a success, recorded as done and never retried. The
+// author's custom.go here builds but has a vet finding.
+func TestEntryPoint_FailsWhenVetFails(t *testing.T) {
+	root := newEntryPointModule(t, "")
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "head", "cmd"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "head", "cmd", "custom.go"), []byte(`package main
+
+import (
+	"fmt"
+
+	"example.com/svc/head/api"
+)
+
+func NewHandler() api.Handler { return &defaultHandler{} }
+
+func ServerOptions() []api.ServerOption { return nil }
+
+func init() { fmt.Printf("%d\n", "not a number") }
+`), 0644))
+
+	log, err := runEntryPointResult(t, root, "../test-fixtures/openapi-spec-bearer.json")
+	require.Error(t, err, "entry-point.sh must fail when go vet does:\n%s", log)
+	assert.Contains(t, log, "go vet")
+}
+
+// TestEntryPoint_FailsWhenTheFunctionDoesNotBuild is kdex-tech/fngogen#24: a
+// generation whose result does not compile must fail the codegen Job.
+func TestEntryPoint_FailsWhenTheFunctionDoesNotBuild(t *testing.T) {
+	root := newEntryPointModule(t, "")
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "head", "cmd"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "head", "cmd", "custom.go"), []byte(`package main
+
+import "example.com/svc/head/api"
+
+func NewHandler() api.Handler { return &defaultHandler{} }
+
+func ServerOptions() []api.ServerOption { return undefinedOptions }
+`), 0644))
+
+	log, err := runEntryPointResult(t, root, "../test-fixtures/openapi-spec-bearer.json")
+	require.Error(t, err, "entry-point.sh must fail when the function doesn't build:\n%s", log)
 }
 
 // TestEntitlementsNeedsRaise drives the floor comparison in entry-point.sh.
@@ -903,8 +950,19 @@ func newEntryPointModule(t *testing.T, entitlementsPin string) string {
 // runEntryPoint drives entry-point.sh the way #11's caller does: TARGET_DIR is
 // a subdirectory of the module at root and API_IMPORT_PATH names its ogen
 // package. fngogen is built into a temp bin dir placed on PATH. It returns the
-// script's combined output.
+// script's combined output, and fails the test if the script fails.
 func runEntryPoint(t *testing.T, root, specPath string) string {
+	t.Helper()
+	out, err := runEntryPointResult(t, root, specPath)
+	if err != nil {
+		t.Fatalf("entry-point.sh: %v\n%s", err, out)
+	}
+	return out
+}
+
+// runEntryPointResult is runEntryPoint for a run that may fail: it returns the
+// script's combined output and its error.
+func runEntryPointResult(t *testing.T, root, specPath string) (string, error) {
 	t.Helper()
 	bin := t.TempDir()
 	build := exec.Command("go", "build", "-o", filepath.Join(bin, "fngogen"), ".")
@@ -923,10 +981,7 @@ func runEntryPoint(t *testing.T, root, specPath string) string {
 		"FUNCTION_API_SPEC="+string(spec),
 	)
 	out, err := ep.CombinedOutput()
-	if err != nil {
-		t.Fatalf("entry-point.sh: %v\n%s", err, out)
-	}
-	return string(out)
+	return string(out), err
 }
 
 func mustAbs(t *testing.T, p string) string {
