@@ -19,9 +19,10 @@ import "fmt"
 // holds one []string per non-empty alternative the function checks (the union
 // of that alternative's bearer and oauth2 strings, via unionAlternative), in
 // declaration order; satisfying any one alternative admits the call. An
-// alternative holding an apiKey scheme is dropped, and an oidc scheme, an
-// operation only API keys could satisfy, or an alternative mixing an apiKey
-// scheme with bearer or oauth2 is an error (see functionAlternatives). An
+// alternative holding an apiKey scheme is dropped, and an oidc scheme, any
+// scheme name outside bearer, oauth2 and the apiKey ones, an operation only
+// API keys could satisfy, or an alternative mixing an apiKey scheme with
+// bearer or oauth2 is an error (see functionAlternatives). An
 // operation inherits the top-level security when it has no security key or a
 // null one, as ogen does. An operation whose effective security is [] or
 // leaves only {} alternatives has no entry, and {} alternatives are dropped

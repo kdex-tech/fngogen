@@ -30,13 +30,16 @@ var oidcSchemeNames = []string{"oidc", "openIdConnect"}
 // functionAlternatives applies the scheme model to sec, the security
 // alternatives found at where ("top-level security" or "security of METHOD
 // /path"), and returns those the function checks, in declaration order: {}
-// stays, an alternative holding an apiKey scheme is dropped, any other is
-// kept. It refuses, naming the location and the alternative's index, an oidc
-// (or openIdConnect) scheme and an alternative that mixes an apiKey scheme
-// with bearer or oauth2. For an operation's effective security (operation
-// true) it also refuses a non-empty sec left with no alternative, which
-// nothing could satisfy. nexus-manager's KDexFunction admission applies the
-// same three rules; after the location ("METHOD /path" or "top-level" here,
+// stays, an alternative holding an apiKey scheme is dropped, a bearer or
+// oauth2 one is kept. It refuses, naming the location and the alternative's
+// index, an oidc (or openIdConnect) scheme, any scheme name other than
+// bearer, oauth2 and the three apiKey ones (the gate fills no other slot, so
+// reading one as bearer would admit what the gate refuses), and an
+// alternative that mixes an apiKey scheme with bearer or oauth2. For an
+// operation's effective security (operation true) it also refuses a
+// non-empty sec left with no alternative, which nothing could satisfy.
+// nexus-manager's KDexFunction admission applies the same rules; after the
+// location ("METHOD /path" or "top-level" here,
 // "spec.api.paths[/path].method" there) the messages are word for word the
 // same. This is defence in depth. A malformed scheme value is an error even
 // in an alternative that is dropped. See kdex-tech/fngogen#25.
@@ -62,6 +65,8 @@ func functionAlternatives(sec []any, where string, operation bool) ([]map[string
 				if checked == "" {
 					checked = name
 				}
+			default:
+				return nil, fmt.Errorf("%s security[%d]: scheme %q is not supported; use bearer, oauth2, apiKeyCookie, apiKeyHeader or apiKeyQuery", loc, i, name)
 			}
 		}
 		if apiKey != "" && checked != "" {

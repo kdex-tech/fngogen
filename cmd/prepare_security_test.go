@@ -46,7 +46,7 @@ func TestBearerOnlySecurity(t *testing.T) {
 		{"apiKey beside {} leaves {}",
 			op(`[{},{"apiKeyHeader":[]},{"oauth2":["y"]}]`), `[{},{"bearer":["y"]}]`},
 		{"schemes reduced to canonical",
-			`{"components":{"securitySchemes":{"jwt":{"type":"http","scheme":"bearer"},"apiKeyHeader":{"type":"apiKey","in":"header","name":"X"}}},"paths":{"/x":{"put":{"security":[{"jwt":["a"]}]}}}}`,
+			`{"components":{"securitySchemes":{"jwt":{"type":"http","scheme":"bearer"},"apiKeyHeader":{"type":"apiKey","in":"header","name":"X"}}},"paths":{"/x":{"put":{"security":[{"oauth2":["a"]},{"apiKeyHeader":["a"]}]}}}}`,
 			`[{"bearer":["a"]}]`},
 	}
 	for _, tt := range tests {
@@ -230,6 +230,16 @@ var schemeRuleRejections = []struct {
 		[]string{`PUT /v1/x/{id} security[1]: alternative mixes apiKeyQuery with oauth2`, "use separate alternatives"}},
 	{"apiKey mixed at the top level, inherited by nothing", `[{"apiKeyHeader":[],"bearer":[]}]`, `"security":[]`,
 		[]string{`top-level security[0]: alternative mixes apiKeyHeader with bearer`}},
+	{"unknown scheme name", "", `"security":[{"Bearer":["a"]}]`,
+		[]string{`PUT /v1/x/{id} security[0]: scheme "Bearer" is not supported; use bearer, oauth2, apiKeyCookie, apiKeyHeader or apiKeyQuery`}},
+	{"scopeless typo'd apiKey beside bearer", "", `"security":[{"bearer":["x"]},{"apikeyHeader":[]}]`,
+		[]string{`PUT /v1/x/{id} security[1]: scheme "apikeyHeader" is not supported; use bearer, oauth2, apiKeyCookie, apiKeyHeader or apiKeyQuery`}},
+	{"unknown scheme name beside bearer in one alternative", "", `"security":[{"bearer":["x"],"mutualTLS":[]}]`,
+		[]string{`PUT /v1/x/{id} security[0]: scheme "mutualTLS" is not supported; use bearer`}},
+	{"unknown scheme name on an optional-auth operation", "", `"security":[{},{"basic":[]}]`,
+		[]string{`PUT /v1/x/{id} security[1]: scheme "basic" is not supported; use bearer`}},
+	{"unknown scheme name at the top level, inherited by nothing", `[{"jwt":["x"]}]`, `"security":[]`,
+		[]string{`top-level security[0]: scheme "jwt" is not supported; use bearer`}},
 }
 
 // TestPrepareSpec_SchemeRules is kdex-tech/fngogen#25: --prepare refuses an

@@ -32,6 +32,7 @@ A function's spec also tells the proxy which credentials to admit. Each scheme n
 - `{bearer: []}` asks for a valid token and nothing more: no token gets 401. `{}` (or `security: []` on the operation) is anonymous: no token needed.
 - Admission (nexus-manager) and generation both refuse, naming the operation and the alternative:
   - any `oidc` or `openIdConnect` scheme, anywhere;
+  - any other scheme name outside `bearer`, `oauth2`, `apiKeyCookie`, `apiKeyHeader` and `apiKeyQuery`, such as `Bearer`, `basic` or the typo `apikeyHeader`: the gate fills no slot for it, so nothing could satisfy it there;
   - an operation whose every alternative holds an apiKey scheme (and no `{}`): nothing can satisfy it;
   - an alternative that mixes an apiKey scheme with `bearer` or `oauth2`, such as `{apiKeyHeader: [], bearer: [x]}`: nothing can satisfy it at the gate. Use separate alternatives.
 - **Breaking:** before #25 an apiKey alternative was rewritten to `bearer`, so a scopeless one (`{apiKeyHeader: []}`) admitted any valid FAT at the function, and `--prepare` warned about it. Such an alternative is now dropped; alone, it fails generation.
