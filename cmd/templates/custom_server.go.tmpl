@@ -19,7 +19,7 @@ The generated main.go has already set:
   - no WriteTimeout, because it would cap every text/event-stream response.
 
 Change any of them here. On SIGTERM, main.go calls Shutdown with a grace of
-SHUTDOWN_GRACE_SECONDS (default 20s); see ShuttingDown() in main.go.
+SHUTDOWN_GRACE_SECONDS (default 20s, at most 300s); see ShuttingDown() in main.go.
 
 NOTE: This file will NOT be overwritten on regeneration.
 */

@@ -1510,6 +1510,99 @@ func TestClockSkew(t *testing.T) {
 	runProbe(t, "clock_skew", probe)
 }
 
+// TestGenerate_BearerClockSkewBounded is kdex-tech/fngogen#29: an absurd
+// CLOCK_SKEW_SECONDS must not turn exp, nbf and iat off. Above 300 seconds,
+// negative or unparsable, it falls back to the 30s default; 9223372036 seconds
+// overflowed time.Duration into a 292-year leeway.
+func TestGenerate_BearerClockSkewBounded(t *testing.T) {
+	generateFixture(t, "openapi-spec-bearer.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	entitlements "github.com/kdex-tech/entitlements/go"
+
+	"function/api"
+)
+
+func TestClockSkewBounded(t *testing.T) {
+	priv := startTestJWKS(t)
+	ctx := context.WithValue(context.Background(), routeKeyContextKey{}, "PUT /v1/users/{id}")
+	ctx = context.WithValue(ctx, bindingContextKey{}, entitlements.Binding{"id": "u1"})
+	expiredAgo := func(d time.Duration) string {
+		return mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(-d).Unix()})
+	}
+	for _, tc := range []struct {
+		name, skew string
+		ago        time.Duration
+		accepted   bool
+	}{
+		{"default: expired beyond 30s", "", time.Minute, false},
+		{"default: expired inside 30s", "", 20 * time.Second, true},
+		{"9223372036 falls back to the default", "9223372036", time.Hour, false},
+		{"9223372037 falls back to the default", "9223372037", 20 * time.Second, true},
+		{"301 falls back to the default", "301", 200 * time.Second, false},
+		{"300 is accepted", "300", 200 * time.Second, true},
+		{"negative falls back to the default", "-5", 20 * time.Second, true},
+		{"unparsable falls back to the default", "5m", 200 * time.Second, false},
+	} {
+		t.Setenv("CLOCK_SKEW_SECONDS", tc.skew)
+		s := NewSecurity()
+		_, err := s.HandleBearer(ctx, "op", api.Bearer{Token: expiredAgo(tc.ago)})
+		if got := err == nil; got != tc.accepted {
+			t.Errorf("%s: expired %s ago: accepted=%v, want %v (err: %v)", tc.name, tc.ago, got, tc.accepted, err)
+		}
+	}
+}
+`
+	runProbe(t, "clock_skew_bounded", probe)
+}
+
+// TestGenerate_EnvSecondsBounded: SHUTDOWN_GRACE_SECONDS and
+// CLOCK_SKEW_SECONDS are read by one envSeconds helper, generated with or
+// without security, which range-checks the seconds before converting them to
+// a time.Duration. See kdex-tech/fngogen#29.
+func TestGenerate_EnvSecondsBounded(t *testing.T) {
+	generateFixture(t, "openapi-spec.json")
+
+	probe := `package main
+
+import (
+	"testing"
+	"time"
+)
+
+func TestEnvSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", 20 * time.Second},
+		{"0", 0},
+		{"300", 300 * time.Second},
+		{"301", 20 * time.Second},
+		{"9223372036", 20 * time.Second},
+		{"9223372037", 20 * time.Second},
+		{"99999999999999999999", 20 * time.Second},
+		{"-1", 20 * time.Second},
+		{"20s", 20 * time.Second},
+	} {
+		t.Setenv("SHUTDOWN_GRACE_SECONDS", tc.value)
+		if got := envSeconds("SHUTDOWN_GRACE_SECONDS", 20, 300); got != tc.want {
+			t.Errorf("SHUTDOWN_GRACE_SECONDS=%q: %s, want %s", tc.value, got, tc.want)
+		}
+	}
+}
+`
+	runProbe(t, "env_seconds", probe)
+}
+
 // TestGenerate_BearerHardening is kdex-tech/fngogen#23: a token's alg must be
 // one its JWKS key declares (or, for a key declaring none, the one its type
 // implies), never none or an HMAC: a symmetric (oct) key in the JWKS verifies

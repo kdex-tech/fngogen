@@ -37,7 +37,10 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	grace := shutdownGrace()
+	// How long SIGTERM waits for in-flight requests: under Kubernetes'
+	// default 30s terminationGracePeriodSeconds, so the process exits
+	// before SIGKILL.
+	grace := envSeconds("SHUTDOWN_GRACE_SECONDS", shutdownGraceDefault, shutdownGraceMax)
 
 	server := &http.Server{
 		Addr:              fmt.Sprintf(":%s", port),
@@ -77,6 +80,12 @@ func main() {
 	}
 }
 
+// SHUTDOWN_GRACE_SECONDS, in seconds: its default and its largest value.
+const (
+	shutdownGraceDefault = 20
+	shutdownGraceMax     = 300
+)
+
 var shuttingDown = make(chan struct{})
 
 // ShuttingDown is closed when the function receives SIGTERM or SIGINT and
@@ -89,19 +98,20 @@ func ShuttingDown() <-chan struct{} {
 	return shuttingDown
 }
 
-// shutdownGrace is how long SIGTERM waits for in-flight requests:
-// SHUTDOWN_GRACE_SECONDS, default 20s -- under Kubernetes' default 30s
-// terminationGracePeriodSeconds, so the process exits before SIGKILL.
-func shutdownGrace() time.Duration {
-	const defaultGrace = 20 * time.Second
-	v := os.Getenv("SHUTDOWN_GRACE_SECONDS")
+// envSeconds reads the environment variable name as a whole number of
+// seconds from 0 to maxSeconds, defSeconds when it is unset. A negative,
+// unparsable or too large value is logged and replaced by defSeconds: it is
+// range-checked as an int before it becomes a time.Duration, which a large
+// value would overflow. See kdex-tech/fngogen#29.
+func envSeconds(name string, defSeconds, maxSeconds int) time.Duration {
+	v := os.Getenv(name)
 	if v == "" {
-		return defaultGrace
+		return time.Duration(defSeconds) * time.Second
 	}
 	seconds, err := strconv.Atoi(v)
-	if err != nil || seconds < 0 {
-		log.Printf("ignoring invalid SHUTDOWN_GRACE_SECONDS=%q; using %s", v, defaultGrace)
-		return defaultGrace
+	if err != nil || seconds < 0 || seconds > maxSeconds {
+		log.Printf("ignoring invalid %s=%q (want 0 to %d); using %ds", name, v, maxSeconds, defSeconds)
+		return time.Duration(defSeconds) * time.Second
 	}
 	return time.Duration(seconds) * time.Second
 }
@@ -169,7 +179,8 @@ type security struct {
 	checker entitlements.EntitlementsChecker
 	debug bool
 	issuer string
-	// leeway is the clock skew allowed on exp, nbf and iat. See clockSkew.
+	// leeway is the clock skew allowed on exp, nbf and iat. See
+	// clockSkewDefault.
 	leeway time.Duration
 	// jwks is nil until the host's JWKS has loaded. See NewSecurity.
 	jwks atomic.Pointer[keyfunc.JWKS]
@@ -206,7 +217,7 @@ func NewSecurity() *security {
 		checker: *entitlements.NewEntitlementsChecker(anonymousEntitlements, "bearer", false),
 		debug: debug == "true",
 		issuer: issuer,
-		leeway: clockSkew(),
+		leeway: envSeconds("CLOCK_SKEW_SECONDS", clockSkewDefault, clockSkewMax),
 		requirements: map[string][]entitlements.ParsedRequirements{},
 	}
 	for route, alts := range operationRequirements {
@@ -234,21 +245,13 @@ func NewSecurity() *security {
 	return s
 }
 
-// clockSkew is the leeway allowed on a token's exp, nbf and iat:
-// CLOCK_SKEW_SECONDS, default 30s.
-func clockSkew() time.Duration {
-	const defaultSkew = 30 * time.Second
-	v := os.Getenv("CLOCK_SKEW_SECONDS")
-	if v == "" {
-		return defaultSkew
-	}
-	seconds, err := strconv.Atoi(v)
-	if err != nil || seconds < 0 {
-		log.Printf("ignoring invalid CLOCK_SKEW_SECONDS=%q; using %s", v, defaultSkew)
-		return defaultSkew
-	}
-	return time.Duration(seconds) * time.Second
-}
+// CLOCK_SKEW_SECONDS, the leeway allowed on a token's exp, nbf and iat, in
+// seconds: its default and its largest value. A larger leeway would make exp
+// meaningless. See kdex-tech/fngogen#29.
+const (
+	clockSkewDefault = 30
+	clockSkewMax     = 300
+)
 
 // jwksRefreshRateLimit is the least time between two JWKS fetches triggered by
 // unknown kids.
