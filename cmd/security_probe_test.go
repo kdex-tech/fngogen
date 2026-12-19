@@ -255,6 +255,11 @@ func TestGenerate_OptionalAuth(t *testing.T) {
 	t.Run("verified identity apart from entitlement", func(t *testing.T) {
 		runProbeFile(t, "verified_identity")
 	})
+	// kdex-tech/fngogen#25 (quad 2): the function applies no anonymous
+	// entitlement set, whatever ANONYMOUS_ENTITLEMENTS says.
+	t.Run("ANONYMOUS_ENTITLEMENTS ignored", func(t *testing.T) {
+		runProbeFile(t, "anonymous_entitlements")
+	})
 	// kdex-tech/fngogen#28 must not open optional auth either: while the JWKS
 	// hasn't loaded, a request with no token is served on {} and security: []
 	// operations, but one carrying a token to a secured operation is 503,
@@ -262,6 +267,20 @@ func TestGenerate_OptionalAuth(t *testing.T) {
 	t.Run("JWKS unavailable", func(t *testing.T) {
 		runProbeFile(t, "optional_auth_no_jwks")
 	})
+}
+
+// TestGenerate_ScopelessBearerMatchesGate is kdex-tech/fngogen#25 (quad 2):
+// {bearer: []} asks for a valid token holding at least one entitlement, as
+// at host-manager's gate, which files a "bearer" bucket only for a caller
+// holding one. On [{bearer: []}] a token holding none is 403; on
+// [{}, {bearer: []}] it is admitted through {}, verified but not entitled.
+// The fixture's operations have the optional-auth fixture's shapes, so its
+// claims-reporting server (testdata/optional_auth_server.go.txt) serves it.
+func TestGenerate_ScopelessBearerMatchesGate(t *testing.T) {
+	generateFixture(t, "openapi-spec-scopeless-bearer.json")
+	writeJWTProbeHelpers(t)
+	writeProbeSource(t, "optional_auth_server")
+	runProbeFile(t, "scopeless_bearer")
 }
 
 // TestGenerate_NonBearerSchemesAcceptOnlyTheFAT is kdex-tech/fngogen#18 and

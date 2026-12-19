@@ -1,0 +1,28 @@
+package main
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+// TestAnonymousEntitlementsIgnored: the function never applies an anonymous
+// entitlement set to an operation's requirements (the host injects none, and
+// the design says the function doesn't apply the host's). A token holding no
+// entitlement satisfies neither [{}, {bearer: [a]}]'s second alternative nor
+// PUT /v1/roles/{key}'s, even with ANONYMOUS_ENTITLEMENTS naming a and z.
+func TestAnonymousEntitlementsIgnored(t *testing.T) {
+	t.Setenv("ANONYMOUS_ENTITLEMENTS", "a z")
+	priv := startTestJWKS(t)
+	base := startClaimsReporter(t)
+	none := mintTestJWT(t, priv, jwt.MapClaims{"exp": time.Now().Add(time.Hour).Unix()})
+	if status, body := call(t, "PUT", base+"/v1/users/u1", none); status != http.StatusInternalServerError || !strings.Contains(body, "claims=false verified=true") {
+		t.Errorf("[{}, {bearer: [a]}]: status %d body %s, want 500 with claims=false verified=true", status, body)
+	}
+	if status, body := call(t, "PUT", base+"/v1/roles/r1", none); status != http.StatusForbidden {
+		t.Errorf("[{bearer: [roles:{key}:update]}, {bearer: [z]}]: status %d body %s, want 403", status, body)
+	}
+}

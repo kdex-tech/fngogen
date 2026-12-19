@@ -348,11 +348,13 @@ func NewSecurity() *security {
 		log.Fatal("JWKS_URL environment variable is required for security")
 	}
 
-	anonymousEntitlements := strings.Fields(os.Getenv("ANONYMOUS_ENTITLEMENTS"))
-
+	// No anonymous entitlement set: the host injects none into a function,
+	// and the function never applies the host's to an operation's
+	// requirements, so a caller holding no entitlement satisfies only {}.
+	// See kdex-tech/fngogen#25.
 	s := &security{
 		audience: audience,
-		checker: *entitlements.NewEntitlementsChecker(anonymousEntitlements, "bearer", false),
+		checker: *entitlements.NewEntitlementsChecker(nil, "bearer", false),
 		debug: debug == "true",
 		issuer: issuer,
 		leeway: envSeconds("CLOCK_SKEW_SECONDS", clockSkewDefault, clockSkewMax),
@@ -660,8 +662,9 @@ var entitlementBindings = map[string]map[string][]bindingSource{
 // alternative the function checks, any one of which admits the call: the
 // bearer and oauth2 strings of the spec's alternatives, those holding an
 // apiKey scheme dropped (an apiKey only tells the proxy to accept API keys).
-// An empty list asks only for a valid token. An operation whose alternatives
-// are all empty ({}) has no entry. HandleBearer authorizes from this table,
+// An empty list asks for a valid token holding at least one entitlement, as
+// at the gate. An operation whose alternatives are all empty ({}) has no
+// entry. HandleBearer authorizes from this table,
 // not from the roles ogen passes it, because ogen merges same-scheme
 // alternatives into a single list that must hold in full. See
 // kdex-tech/fngogen#18 and #25.
@@ -904,7 +907,18 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 		}
 	}
 
-	ent := s.checker.ParseEntitlements(entitlements.Entitlements{"bearer": held})
+	// The held entitlements, bucketed as host-manager's gate buckets them
+	// (internal/auth/authorization.go userEntitlements): under "bearer" only
+	// when the token holds at least one. The checker refuses a scheme whose
+	// bucket is absent, so a token holding none satisfies no alternative
+	// that names bearer -- not even {bearer: []} -- exactly as at the gate,
+	// whose anonymous fallback the function doesn't apply. See
+	// kdex-tech/fngogen#25.
+	presented := entitlements.Entitlements{}
+	if len(held) > 0 {
+		presented["bearer"] = held
+	}
+	ent := s.checker.ParseEntitlements(presented)
 	for i, parsed := range s.requirements[route] {
 		// Bind each {placeholder} to the instance this request addresses before
 		// verifying: unbound, it is a literal only a held wildcard satisfies. An
@@ -985,7 +999,7 @@ func bindFailure(err error) string {
 // function holds what the gate checked: a string is ONE entitlement, trimmed
 // and never split on whitespace, and each element of an array is trimmed. A
 // missing claim, JSON null (a nil slice marshals so) or a blank string holds
-// nothing, which still satisfies an alternative that asks for nothing. Any
+// nothing, which satisfies only {} (see authorize). Any
 // other shape -- an array with a non-string element, a number, an object -- is
 // an invalid token: an error, refused outright, never a skip that could fall
 // through to an empty alternative. Where the gate is lenient with those, the

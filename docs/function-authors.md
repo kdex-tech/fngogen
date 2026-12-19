@@ -29,7 +29,8 @@ A function's spec also tells the proxy which credentials to admit. Each scheme n
 | `oidc` (`openIdConnect`) | nothing | refused, at admission and at generation |
 
 - Declare API keys as their own alternatives beside a `bearer` or `oauth2` one, for example `[{bearer: [x]}, {apiKeyHeader: [x]}, {apiKeyQuery: [x]}]`. The function checks `{bearer: [x]}` only.
-- `{bearer: []}` asks for a valid token and nothing more: no token gets 401. `{}` (or `security: []` on the operation) is anonymous: no token needed.
+- `{bearer: []}` asks for a valid token holding at least one entitlement, as at the gate, which files a caller's entitlements under `bearer` only when there is one: no token gets 401, a valid token holding none gets 403 (on `[{}, {bearer: []}]` it is admitted through `{}`, signed in but not entitled). `{}` (or `security: []` on the operation) is anonymous: no token needed.
+- The function applies no anonymous entitlement set: `ANONYMOUS_ENTITLEMENTS` is not read.
 - Admission (nexus-manager) and generation both refuse, naming the operation and the alternative:
   - any `oidc` or `openIdConnect` scheme, anywhere;
   - any other scheme name outside `bearer`, `oauth2`, `apiKeyCookie`, `apiKeyHeader` and `apiKeyQuery`, such as `Bearer`, `basic` or the typo `apikeyHeader`: the gate fills no slot for it, so nothing could satisfy it there;

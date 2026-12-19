@@ -71,7 +71,7 @@ A KDexFunction's `spec.api` may declare several security schemes on an operation
 - **Anonymous requests get no FAT.** The proxy deletes `Authorization`.
   - A function's ops reach anonymous callers only when they declare `security: []` (no auth) or include an empty alternative `{}` (optional auth).
   - At the gate, an empty alternative is a requirement with nothing to satisfy. Anonymous reach to the function as a whole still needs `functions:<basePath>:read` from the host's anonymous set, as today's public ops already do.
-  - The host never injects `ANONYMOUS_ENTITLEMENTS` into a function, and the function does not apply the host's anonymous set to op-level requirements.
+  - The host never injects `ANONYMOUS_ENTITLEMENTS` into a function, and the function does not apply the host's anonymous set to op-level requirements. *(Since fngogen#25 the generated function no longer reads `ANONYMOUS_ENTITLEMENTS` at all: nothing in the workspace sets it.)*
 - **ogen behavior** (verified 2026-11-01 with `ogen@latest`):
   - An empty alternative `{}` compiles to an always-satisfied requirement.
   - A scheme's security handler returning `ogenerrors.ErrSkipServerSecurity` marks that scheme as not satisfied, so evaluation moves on to the other alternatives. Any other error fails the request immediately.
@@ -97,7 +97,7 @@ A KDexFunction's `spec.api` may declare several security schemes on an operation
 3. **One security handler.**
    - `HandleBearer` verifies the JWT as today: JWKS, `aud`, `iss`, required `exp`.
    - It then authorizes on `entitlements` against the operation's alternatives from `operationRequirements`. Placeholder binding applies to each alternative as today.
-   - A missing `entitlements` claim is treated as an empty list, not as an error.
+   - A missing `entitlements` claim is treated as an empty list, not as an error. *(Since fngogen#25: an empty list satisfies only `{}`, as at the gate.)*
    - **On no alternative satisfied, return `ogenerrors.ErrSkipServerSecurity`.** For an op without `{}`, ogen then refuses the call, and the generated error handler answers 403: the token is valid, the caller is not permitted (fngogen#21). For an op with `{}`, the request proceeds without claims.
    - An invalid token (signature, `aud`, `iss`, `exp`) stays a hard error, answered 401.
 4. **Delete the other handlers.** Remove `handleApiKey`, `HandleApiKey*`, `HandleOAuth2` and `HandleOpenIdConnect`, the PASETO key fetching (`PASETO_PKS_URL`) and the token-prefix restore. Also remove the `APIKey*Security` / `OAuth2Security` / `OpenIdConnectSecurity` template flags.
@@ -174,7 +174,7 @@ Ruled 2026-12-19. The function only ever receives FATs. A function's api spec al
   4. any other scheme name, anywhere: `PUT /x security[N]: scheme "Bearer" is not supported; use bearer, oauth2, apiKeyCookie, apiKeyHeader or apiKeyQuery`. Inside one alternative, scheme names are checked in sorted order, so the first refused name (rule 1 or 4) is the one quoted.
 - **The live knowdb shape** `[{bearer: [x]}, {apiKeyHeader: [x]}, {apiKeyQuery: [x]}]` (service-backed, so not generated, but seen by admission) passes, and generates `{bearer: [x]}` only.
 - **The stderr warning for scopeless non-bearer alternatives is gone.** A scopeless apiKey alternative used to become "any valid FAT"; it is now dropped, and if it was the operation's only alternative, generation fails (rule 2).
-- **"Signed in" apart from "entitled".** `{bearer: []}` requires a token with no entitlement beyond it; `{}` is anonymous. On an optional-auth operation (`[{}, {bearer: [a]}]`) a valid token lacking `a` is still admitted through `{}`, as the gate does. The generated `VerifiedTokenContextKey` holds the claims (`jwt.MapClaims`) of any token that verified, whether or not an alternative was satisfied; `UserContextKey` keeps its meaning (an alternative was satisfied). Because ogen discards a skipped security handler's context, `HandleBearer` records the claims on the request's `authOutcome`, and `bindRequestPlaceholders` wraps the request context in `verifiedTokenContext`, which answers `VerifiedTokenContextKey` from it. Neither value is ever logged.
+- **"Signed in" apart from "entitled".** `{bearer: []}` requires a token holding at least one entitlement, as at the gate: host-manager's `userEntitlements` files a caller's entitlements under `bearer` only when there is one, and the entitlements checker refuses a scheme whose bucket is absent (no anonymous or base patterns apply at the function). So `authorize` builds the presented set the same way, and a valid token holding none satisfies only `{}`. `{}` is anonymous. On an optional-auth operation (`[{}, {bearer: [a]}]`) a valid token lacking `a` is still admitted through `{}`, as the gate does. The generated `VerifiedTokenContextKey` holds the claims (`jwt.MapClaims`) of any token that verified, whether or not an alternative was satisfied; `UserContextKey` keeps its meaning (an alternative was satisfied). Because ogen discards a skipped security handler's context, `HandleBearer` records the claims on the request's `authOutcome`, and `bindRequestPlaceholders` wraps the request context in `verifiedTokenContext`, which answers `VerifiedTokenContextKey` from it. Neither value is ever logged.
 
 ## Calls made by the designer (check these)
 
