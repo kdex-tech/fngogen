@@ -1,5 +1,12 @@
 {
   "components": {
+    "securitySchemes": {
+      "bearer": {
+        "bearerFormat": "JWT",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    },
     "schemas": {
       "Failure": {
         "properties": {
@@ -61,6 +68,13 @@
       },
       "post": {
         "operationId": "gen-v1-items-post",
+        "security": [
+          {
+            "bearer": [
+              "items:write"
+            ]
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {

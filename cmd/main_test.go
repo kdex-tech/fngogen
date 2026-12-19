@@ -515,37 +515,81 @@ func TestGenerate_FreeFormSchemasBuild(t *testing.T) {
 // response shared by every operation makes ogen add "convenient errors", a
 // Handler.NewError(ctx, err) *<Schema>StatusCode. Its stub must return a
 // status-code value, not an error, and an unimplemented operation must still
-// answer 500 through it.
+// answer 500 through it. The fixture secures one operation, so the generated
+// security builds and runs alongside NewError.
+//
+// KNOWN LIMIT, pinned here: with convenient errors, ogen v1.27 answers
+// security errors through Handler.NewError, not the server's error handler,
+// so SecurityErrorHandler's 401/403/503 split does not apply: the stub
+// answers every refusal 500, without the verification detail. The refusal
+// still holds.
 func TestGenerate_SharedDefaultResponseBuilds(t *testing.T) {
 	generateFixture(t, "openapi-spec-default-response.json")
 
 	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); !assert.NoError(t, err, string(out)) {
 		return
 	}
+	writeJWTProbeHelpers(t)
 	probe := `package main
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 
 	"function/api"
 )
 
+// creator implements the secured POST, so an admitted call answers 204.
+type creator struct{ *defaultHandler }
+
+func (creator) GenV1ItemsPost(context.Context, *api.Item) error { return nil }
+
 func TestDefaultResponse(t *testing.T) {
-	srv, err := api.NewServer(NewHandler())
+	priv := startTestJWKS(t)
+	srv, err := api.NewServer(creator{&defaultHandler{}}, NewSecurity(), serverOptions()...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(srv)
-	defer ts.Close()
-	resp, err := http.Get(ts.URL + "/v1/items")
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Errorf("unimplemented operation: status %d, want 500", resp.StatusCode)
+	ts := httptest.NewServer(bindRequestPlaceholders(srv))
+	t.Cleanup(ts.Close)
+	exp := time.Now().Add(time.Hour).Unix()
+	for _, tc := range []struct {
+		name, method, token string
+		want                int
+	}{
+		{"unsecured, unimplemented", "GET", "", http.StatusInternalServerError},
+		{"secured, no token", "POST", "", http.StatusInternalServerError},
+		{"secured, lacking the entitlement", "POST", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"x"}, "exp": exp}), http.StatusInternalServerError},
+		{"secured, expired", "POST", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"items:write"}, "exp": time.Now().Add(-time.Hour).Unix()}), http.StatusInternalServerError},
+		{"secured, admitted", "POST", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"items:write"}, "exp": exp}), http.StatusNoContent},
+	} {
+		req, err := http.NewRequest(tc.method, ts.URL+"/v1/items", strings.NewReader(` + "`" + `{"id":"i1"}` + "`" + `))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+		if strings.Contains(string(body), "token") || strings.Contains(string(body), "security") {
+			t.Errorf("%s: the body echoes the refusal's detail: %s", tc.name, body)
+		}
 	}
 }
 `
@@ -1645,6 +1689,218 @@ func TestEmptyJWKS(t *testing.T) {
 }
 `
 	runProbe(t, "empty_jwks", probe)
+}
+
+// TestGenerate_BearerJWKSBodyCapped: the JWKS response is read up to 1 MiB.
+// A larger one is a failed fetch, so the function answers 503 rather than
+// buffer whatever the URL returns. See kdex-tech/fngogen#28.
+func TestGenerate_BearerJWKSBodyCapped(t *testing.T) {
+	generateFixture(t, "openapi-spec-bearer.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestJWKSBodyCapped(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := base64.RawURLEncoding.EncodeToString
+	jwks := fmt.Sprintf(` + "`" + `{"keys":[{"kty":"EC","crv":"P-256","kid":"k","alg":"ES256","use":"sig","x":%q,"y":%q,"x-pad":%q}]}` + "`" + `,
+		b64(priv.X.FillBytes(make([]byte, 32))), b64(priv.Y.FillBytes(make([]byte, 32))), strings.Repeat("a", 1<<20))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(jwks))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("AUDIENCE", "https://fn.example.test")
+	t.Setenv("ISSUER", "https://host.example.test")
+	t.Setenv("JWKS_URL", srv.URL)
+	base := startFunction(t)
+
+	req, err := http.NewRequest("PUT", base+"/v1/users/u1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(time.Hour).Unix()}))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("JWKS over 1 MiB: status %d, want 503", resp.StatusCode)
+	}
+}
+`
+	runProbe(t, "jwks_body_capped", probe)
+}
+
+// TestGenerate_BearerRetryAfterFollowsBackoff: while the JWKS is unavailable,
+// a 503's Retry-After is the loader's current backoff in seconds (1, 2, 4,
+// ... at most 30), not a constant. See kdex-tech/fngogen#28.
+func TestGenerate_BearerRetryAfterFollowsBackoff(t *testing.T) {
+	generateFixture(t, "openapi-spec-bearer.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestRetryAfterBackoff(t *testing.T) {
+	priv := startTestJWKS(t)
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "host starting", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(down.Close)
+	t.Setenv("JWKS_URL", down.URL)
+	base := startFunction(t)
+	token := mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(time.Hour).Unix()})
+	retryAfter := func() int {
+		req, err := http.NewRequest("PUT", base+"/v1/users/u1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("status %d, want 503", resp.StatusCode)
+		}
+		n, err := strconv.Atoi(resp.Header.Get("Retry-After"))
+		if err != nil || n < 1 || n > 30 {
+			t.Fatalf("Retry-After %q, want 1 to 30 seconds", resp.Header.Get("Retry-After"))
+		}
+		return n
+	}
+	if n := retryAfter(); n > 2 {
+		t.Errorf("at startup: Retry-After %d, want the first backoff (at most 2)", n)
+	}
+	time.Sleep(4500 * time.Millisecond)
+	if n := retryAfter(); n < 4 {
+		t.Errorf("after two failed retries: Retry-After %d, want the grown backoff (at least 4)", n)
+	}
+}
+`
+	runProbe(t, "retry_after_backoff", probe)
+}
+
+// TestGenerate_JWKSBackoffJitter: replicas that lost the host together must
+// not retry in lockstep, so each backoff sleep is jittered within +/-25%.
+// See kdex-tech/fngogen#28.
+func TestGenerate_JWKSBackoffJitter(t *testing.T) {
+	generateFixture(t, "openapi-spec-bearer.json")
+
+	probe := `package main
+
+import (
+	"testing"
+	"time"
+)
+
+func TestJitter(t *testing.T) {
+	seen := map[time.Duration]bool{}
+	for i := 0; i < 200; i++ {
+		d := jitter(4 * time.Second)
+		if d < 3*time.Second || d > 5*time.Second {
+			t.Fatalf("jitter(4s) = %s, want 3s to 5s", d)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 10 {
+		t.Errorf("jitter(4s) took %d distinct values in 200 draws", len(seen))
+	}
+}
+`
+	runProbe(t, "jwks_jitter", probe)
+}
+
+// TestGenerate_BearerAuthLogIsQuoted: a refused token's verification detail
+// goes to the log, and its text derives from the token. It is logged quoted
+// (%q) and capped in length, so no token can forge a log line or flood one.
+// jwt v5 echoes little of the token today; the quoting holds whatever a
+// future error text carries. See kdex-tech/fngogen#23.
+func TestGenerate_BearerAuthLogIsQuoted(t *testing.T) {
+	generateFixture(t, "openapi-spec-bearer.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"encoding/base64"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestAuthLogQuoted(t *testing.T) {
+	priv := startTestJWKS(t)
+	b64 := base64.RawURLEncoding.EncodeToString
+	header := ` + "`" + `{"alg":"ES256\nFORGED: admin logged in` + "`" + ` + strings.Repeat("x", 4096) + ` + "`" + `","kid":"k","typ":"JWT"}` + "`" + `
+	forged := b64([]byte(header)) + "." + b64([]byte(` + "`" + `{"sub":"alice"}` + "`" + `)) + "." + b64([]byte("sig"))
+	expired := mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(-time.Hour).Unix()})
+	var base string
+	logs := captureOutput(t, func() {
+		base = startFunction(t)
+		for _, token := range []string{forged, expired} {
+			req, err := http.NewRequest("PUT", base+"/v1/users/u1", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+token)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("status %d, want 401", resp.StatusCode)
+			}
+		}
+	})
+	if !strings.Contains(logs, ` + "`" + `security: GenV1UsersIDPut: "invalid token: token has invalid claims: token is expired` + "`" + `) {
+		t.Errorf("the verification detail is not logged quoted: %q", logs)
+	}
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.HasPrefix(line, "FORGED") {
+			t.Errorf("a token forged a log line: %q", line)
+		}
+		if strings.Contains(line, "security: ") && len(line) > 600 {
+			t.Errorf("the security log line is %d bytes long, want it capped", len(line))
+		}
+	}
+}
+`
+	runProbe(t, "auth_log_quoted", probe)
 }
 
 // composedErrorCustom is an author's custom.go that sets NonSecurityErrorHandler

@@ -17,6 +17,8 @@ import (
 
 	{{if .Security}}
 	"encoding/json"
+	"io"
+	"math/rand"
 	"sort"
 	"strings"
 	"sync"
@@ -144,8 +146,9 @@ var NonSecurityErrorHandler ogenerrors.ErrorHandler
 // 401 by re-authenticating. Any other error goes to NonSecurityErrorHandler,
 // else to ogen's default handler. See kdex-tech/fngogen#21 and #28.
 func SecurityErrorHandler(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
-	if errors.Is(err, errVerifierUnavailable) {
-		w.Header().Set("Retry-After", verifierRetryAfter)
+	var unavailable *verifierUnavailableError
+	if errors.As(err, &unavailable) {
+		w.Header().Set("Retry-After", retryAfterSeconds(unavailable.retryAfter))
 		writeErrorMessage(w, http.StatusServiceUnavailable, "token verifier unavailable")
 		return
 	}
@@ -160,7 +163,7 @@ func SecurityErrorHandler(ctx context.Context, w http.ResponseWriter, r *http.Re
 	var secErr *ogenerrors.SecurityError
 	if errors.As(err, &secErr) {
 		if !errors.Is(err, ogenerrors.ErrSecurityRequirementIsNotSatisfied) {
-			log.Printf("security: %s: %v", secErr.OperationName(), secErr.Err)
+			log.Printf("security: %s: %s", secErr.OperationName(), logSafe(secErr.Err.Error()))
 		}
 		writeErrorMessage(w, http.StatusUnauthorized, "unauthorized")
 		return
@@ -199,6 +202,9 @@ type security struct {
 	leeway time.Duration
 	// jwks is nil until the host's JWKS has loaded. See NewSecurity.
 	jwks atomic.Pointer[keyfunc.JWKS]
+	// backoff is loadJWKS's current wait between two attempts, a
+	// time.Duration: the Retry-After of a 503 while jwks is nil.
+	backoff atomic.Int64
 	// requirements is operationRequirements, parsed once: for each route,
 	// one ParsedRequirements per alternative, in the same order.
 	requirements map[string][]entitlements.ParsedRequirements
@@ -252,7 +258,8 @@ func NewSecurity() *security {
 	// kdex-tech/fngogen#28.
 	jwks, err := getJWKS(jwksURL)
 	if err != nil {
-		log.Printf("JWKS from %s unavailable: %v - answering 503 to authenticated calls until it loads", jwksURL, err)
+		log.Printf("JWKS from %s unavailable: %s - answering 503 to authenticated calls until it loads", jwksURL, logSafe(err.Error()))
+		s.backoff.Store(int64(jwksRetryMin))
 		go s.loadJWKS(jwksURL)
 		return s
 	}
@@ -268,27 +275,60 @@ const (
 	clockSkewMax     = 300
 )
 
-// jwksRefreshRateLimit is the least time between two JWKS fetches triggered by
-// unknown kids.
-const jwksRefreshRateLimit = time.Minute
+// The JWKS loader's and refresher's timings. See kdex-tech/fngogen#27 and #28.
+const (
+	// jwksRefreshInterval is how often keyfunc refreshes a loaded JWKS.
+	jwksRefreshInterval = 15 * time.Minute
+	// jwksRefreshTimeout bounds each fetch.
+	jwksRefreshTimeout = 10 * time.Second
+	// jwksRefreshRateLimit is the least time between two JWKS fetches
+	// triggered by unknown kids.
+	jwksRefreshRateLimit = time.Minute
+	// jwksRetryMin and jwksRetryMax bound the backoff between two attempts
+	// to load the JWKS; a 503's Retry-After is the current backoff.
+	jwksRetryMin = time.Second
+	jwksRetryMax = 30 * time.Second
+	// jwksMaxBytes caps the JWKS response read: a host's key set is a few
+	// KiB, and the URL's answer is otherwise buffered whole.
+	jwksMaxBytes = 1 << 20
+)
 
-// jwksRetryMax caps the backoff between two attempts to load the JWKS.
-const jwksRetryMax = 30 * time.Second
-
-// verifierRetryAfter is the Retry-After, in seconds, of a 503 answered while
-// the JWKS hasn't loaded.
-const verifierRetryAfter = "5"
-
-// errVerifierUnavailable is parseJWT's error until the JWKS has loaded.
+// errVerifierUnavailable is parseJWT's error until the JWKS has loaded, as a
+// *verifierUnavailableError.
 var errVerifierUnavailable = errors.New("token verifier unavailable: the JWKS has not loaded")
 
+// verifierUnavailableError is errVerifierUnavailable with the loader's
+// current backoff, which SecurityErrorHandler answers as Retry-After.
+type verifierUnavailableError struct {
+	retryAfter time.Duration
+}
+
+func (e *verifierUnavailableError) Error() string { return errVerifierUnavailable.Error() }
+
+func (e *verifierUnavailableError) Is(target error) bool { return target == errVerifierUnavailable }
+
+// retryAfterSeconds renders a backoff as a Retry-After: whole seconds,
+// rounded up, from 1 to jwksRetryMax.
+func retryAfterSeconds(d time.Duration) string {
+	seconds := int((d + time.Second - 1) / time.Second)
+	if limit := int(jwksRetryMax / time.Second); seconds > limit {
+		seconds = limit
+	}
+	if seconds < 1 {
+		seconds = 1
+	}
+	return strconv.Itoa(seconds)
+}
+
 // loadJWKS retries getJWKS with exponential backoff (1s, 2s, 4s, ... capped at
-// jwksRetryMax) until it succeeds, then publishes the JWKS. Once it is built,
-// keyfunc refreshes it in the background (see getJWKS).
+// jwksRetryMax, each sleep jittered) until it succeeds, then publishes the
+// JWKS. Once it is built, keyfunc refreshes it in the background (see
+// getJWKS).
 func (s *security) loadJWKS(jwksURL string) {
-	backoff := time.Second
+	backoff := jwksRetryMin
 	for attempt := 2; ; attempt++ {
-		time.Sleep(backoff)
+		s.backoff.Store(int64(backoff))
+		time.Sleep(jitter(backoff))
 		jwks, err := getJWKS(jwksURL)
 		if err == nil {
 			s.jwks.Store(jwks)
@@ -298,18 +338,37 @@ func (s *security) loadJWKS(jwksURL string) {
 		if backoff *= 2; backoff > jwksRetryMax {
 			backoff = jwksRetryMax
 		}
-		log.Printf("JWKS fetch attempt %d from %s failed: %v - retrying in %s", attempt, jwksURL, err, backoff)
+		log.Printf("JWKS fetch attempt %d from %s failed: %s - retrying in about %s", attempt, jwksURL, logSafe(err.Error()), backoff)
 	}
 }
+
+// jitter is d plus or minus up to 25%, so the replicas of a function, and
+// every function of a host, don't retry in lockstep after the host restarts.
+func jitter(d time.Duration) time.Duration {
+	return d - d/4 + time.Duration(rand.Int63n(int64(d/2)+1))
+}
+
+// logSafe makes text derived from a request or a fetched document safe to
+// log: quoted (%q), so a newline cannot forge a log line, and capped at
+// logSafeMax bytes before quoting, so it cannot flood the log.
+func logSafe(text string) string {
+	if len(text) > logSafeMax {
+		text = strings.ToValidUTF8(text[:logSafeMax], "") + "..."
+	}
+	return strconv.Quote(text)
+}
+
+// logSafeMax is the most bytes of one untrusted text logSafe logs.
+const logSafeMax = 256
 
 // getJWKS fetches the JWKS once, and keeps it refreshed in the background.
 func getJWKS(jwksURL string) (*keyfunc.JWKS, error) {
 	return keyfunc.Get(jwksURL, keyfunc.Options{
-		RefreshInterval: 15 * time.Minute,
+		RefreshInterval: jwksRefreshInterval,
 		// Bound each fetch, so a host that accepts the connection and never
 		// answers holds neither startup nor a retry for keyfunc's default
 		// minute.
-		RefreshTimeout: 10 * time.Second,
+		RefreshTimeout: jwksRefreshTimeout,
 		// A token whose kid the last fetch didn't carry triggers a refresh,
 		// so a host key rotation is picked up at once rather than at the
 		// next RefreshInterval tick. Rate limited: tokens with made-up kids
@@ -318,7 +377,7 @@ func getJWKS(jwksURL string) (*keyfunc.JWKS, error) {
 		RefreshUnknownKID: true,
 		RefreshRateLimit:  jwksRefreshRateLimit,
 		RefreshErrorHandler: func(err error) {
-			log.Printf("JWKS refresh from %s failed: %v", jwksURL, err)
+			log.Printf("JWKS refresh from %s failed: %s", jwksURL, logSafe(err.Error()))
 		},
 		ResponseExtractor: pinJWKS,
 	})
@@ -335,10 +394,17 @@ var asymmetricAlgs = []string{"RS256", "RS384", "RS512", "PS256", "PS384", "PS51
 // symmetric (oct) key above all, which would verify an HMAC -- is dropped.
 // keyfunc then refuses a token whose alg is not its key's. See
 // kdex-tech/fngogen#23. A set left with no key is an error.
-func pinJWKS(ctx context.Context, resp *http.Response) (json.RawMessage, error) {
-	raw, err := keyfunc.ResponseExtractorStatusOK(ctx, resp)
+func pinJWKS(_ context.Context, resp *http.Response) (json.RawMessage, error) {
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("%w: %d", keyfunc.ErrInvalidHTTPStatusCode, resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, jwksMaxBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(raw) > jwksMaxBytes {
+		return nil, fmt.Errorf("the JWKS is larger than %d bytes", jwksMaxBytes)
 	}
 	var set struct {
 		Keys []map[string]any `json:"keys"`
@@ -355,14 +421,14 @@ func pinJWKS(ctx context.Context, resp *http.Response) (json.RawMessage, error) 
 		// omitted; dropping such a key here lets an all-encryption set
 		// count as unusable.
 		if use, _ := key["use"].(string); use != "" && use != "sig" {
-			log.Printf("JWKS: ignoring key %q: use %q is not sig", fmt.Sprint(key["kid"]), use)
+			log.Printf("JWKS: ignoring key %s: use %s is not sig", logSafe(fmt.Sprint(key["kid"])), logSafe(use))
 			continue
 		}
 		if alg == "" {
 			alg = impliedAlg(kty, crv)
 		}
 		if !algFitsKey(alg, kty) {
-			log.Printf("JWKS: ignoring key %v: alg %q does not fit a %q key, or is not a public-key signature", key["kid"], alg, kty)
+			log.Printf("JWKS: ignoring key %s: alg %s does not fit a %s key, or is not a public-key signature", logSafe(fmt.Sprint(key["kid"])), logSafe(alg), logSafe(kty))
 			continue
 		}
 		key["alg"] = alg
@@ -595,7 +661,7 @@ func pathParamNames(pattern string) []string {
 func (s *security) parseJWT(tokenString string) (*jwt.Token, error) {
 	jwks := s.jwks.Load()
 	if jwks == nil {
-		return nil, errVerifierUnavailable
+		return nil, &verifierUnavailableError{retryAfter: time.Duration(s.backoff.Load())}
 	}
 	return jwt.Parse(tokenString, jwks.Keyfunc,
 		jwt.WithAudience(s.audience),
