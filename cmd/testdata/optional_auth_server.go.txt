@@ -1,0 +1,52 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/golang-jwt/jwt/v5"
+
+	"function/api"
+)
+
+type claimsReporter struct{ *defaultHandler }
+
+func (claimsReporter) GenV1UsersIDPut(ctx context.Context, _ api.OptUser, _ api.GenV1UsersIDPutParams) (*api.User, error) {
+	_, has := ctx.Value(UserContextKey).(jwt.MapClaims)
+	return nil, fmt.Errorf("claims=%v", has)
+}
+
+func startClaimsReporter(t *testing.T) string {
+	t.Helper()
+	srv, err := api.NewServer(claimsReporter{&defaultHandler{}}, NewSecurity(), serverOptions()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(bindRequestPlaceholders(srv))
+	t.Cleanup(ts.Close)
+	return ts.URL
+}
+
+// call sends method path with token (none when empty) and returns the status
+// and body.
+func call(t *testing.T, method, url, token string) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(method, url, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body)
+}

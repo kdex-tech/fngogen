@@ -1,0 +1,72 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+
+	"function/api"
+)
+
+func TestComposedErrorHandler(t *testing.T) {
+	priv := startTestJWKS(t)
+	serve := func() string {
+		srv, err := api.NewServer(NewHandler(), NewSecurity(), serverOptions()...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts := httptest.NewServer(bindRequestPlaceholders(srv))
+		t.Cleanup(ts.Close)
+		return ts.URL
+	}
+	do := func(base, token, body string) (*http.Response, string) {
+		req, err := http.NewRequest("PUT", base+"/v1/users/u1", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, string(b)
+	}
+	exp := time.Now().Add(time.Hour).Unix()
+	base := serve()
+
+	if resp, body := do(base, mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo"}, "exp": exp}), ""); resp.StatusCode != http.StatusForbidden {
+		t.Errorf("forbidden: status %d (%s), want 403", resp.StatusCode, body)
+	}
+	resp, body := do(base, mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(-time.Hour).Unix()}), "")
+	if resp.StatusCode != http.StatusUnauthorized || body != `{"error_message":"unauthorized"}` {
+		t.Errorf("expired: status %d body %s, want 401 with a generic body", resp.StatusCode, body)
+	}
+	resp, body = do(base, mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": exp}), "{not json")
+	if resp.StatusCode != http.StatusTeapot || !strings.HasPrefix(body, "author: ") {
+		t.Errorf("undecodable body: status %d body %s, want NonSecurityErrorHandler's 418", resp.StatusCode, body)
+	}
+
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "host starting", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(down.Close)
+	jwksURL := os.Getenv("JWKS_URL")
+	t.Setenv("JWKS_URL", down.URL)
+	downBase := serve()
+	t.Setenv("JWKS_URL", jwksURL)
+	resp, body = do(downBase, mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": exp}), "")
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Errorf("JWKS down: status %d, Retry-After %q (%s), want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"), body)
+	}
+}

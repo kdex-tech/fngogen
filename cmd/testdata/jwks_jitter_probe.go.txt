@@ -1,0 +1,20 @@
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+func TestJitter(t *testing.T) {
+	seen := map[time.Duration]bool{}
+	for i := 0; i < 200; i++ {
+		d := jitter(4 * time.Second)
+		if d < 3*time.Second || d > 5*time.Second {
+			t.Fatalf("jitter(4s) = %s, want 3s to 5s", d)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 10 {
+		t.Errorf("jitter(4s) took %d distinct values in 200 draws", len(seen))
+	}
+}

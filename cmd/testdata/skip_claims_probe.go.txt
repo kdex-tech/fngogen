@@ -1,0 +1,94 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"log"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	entitlements "github.com/kdex-tech/entitlements/go"
+	"github.com/ogen-go/ogen/ogenerrors"
+
+	"function/api"
+)
+
+func TestSkipKeepsClaims(t *testing.T) {
+	priv := startTestJWKS(t)
+	s := NewSecurity()
+	call := func(route string, b entitlements.Binding, ents ...string) (context.Context, error) {
+		ctx := context.WithValue(context.Background(), routeKeyContextKey{}, route)
+		ctx = context.WithValue(ctx, bindingContextKey{}, b)
+		token := mintTestJWT(t, priv, jwt.MapClaims{"entitlements": ents, "exp": time.Now().Add(time.Hour).Unix()})
+		return s.HandleBearer(ctx, "op", api.Bearer{Token: token})
+	}
+	const users = "PUT /v1/users/{id}"
+	usersBinding := entitlements.Binding{"id": "u1"}
+
+	if _, err := call(users, usersBinding, "x"); !errors.Is(err, ogenerrors.ErrSkipServerSecurity) {
+		t.Errorf("unsatisfied: err %v, want ErrSkipServerSecurity", err)
+	}
+
+	ctx, err := call(users, usersBinding, "a")
+	if err != nil {
+		t.Fatalf("satisfied: %v", err)
+	}
+	claims, ok := ctx.Value(UserContextKey).(jwt.MapClaims)
+	if !ok || claims["sub"] != "alice" {
+		t.Errorf("satisfied: claims %v, want sub alice", ctx.Value(UserContextKey))
+	}
+
+	// An alternative whose placeholder is unbound is not satisfied, and the
+	// next alternative still gets its turn.
+	const roles = "PUT /v1/roles/{key}"
+	if _, err := call(roles, entitlements.Binding{}, "z"); err != nil {
+		t.Errorf("unbound first alternative, second satisfied: %v", err)
+	}
+	if _, err := call(roles, entitlements.Binding{}, "roles:analysts:update"); !errors.Is(err, ogenerrors.ErrSkipServerSecurity) {
+		t.Errorf("unbound placeholder: err %v, want ErrSkipServerSecurity", err)
+	}
+
+	token := mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"a"}, "exp": time.Now().Add(time.Hour).Unix()})
+
+	// No route key: the request never passed through bindRequestPlaceholders.
+	// That is a configuration error, not a skip, so it can never fall through
+	// to an empty alternative.
+	ctx, err = s.HandleBearer(context.Background(), "op", api.Bearer{Token: token})
+	if err == nil || !strings.Contains(err.Error(), "is srv.Handler wrapped, not replaced?") {
+		t.Errorf("no route key: err %v, want the wrapped-not-replaced error", err)
+	}
+	if errors.Is(err, ogenerrors.ErrSkipServerSecurity) {
+		t.Errorf("no route key: err %v must not be a skip", err)
+	}
+	if ctx != nil {
+		t.Errorf("no route key: ctx %v, want nil", ctx)
+	}
+
+	// A route absent from operationRequirements has no alternative to satisfy.
+	// That can only be a generator or configuration defect, so it is logged
+	// outside debug, once per route however often it recurs.
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	defer log.SetOutput(os.Stderr)
+	ctx, err = call("PUT /nope", nil, "a")
+	if !errors.Is(err, ogenerrors.ErrSkipServerSecurity) {
+		t.Errorf("unknown route: err %v, want ErrSkipServerSecurity", err)
+	}
+	if ctx != nil {
+		t.Errorf("unknown route: ctx %v, want nil", ctx)
+	}
+	_, _ = call("PUT /nope", nil, "a")
+	if n := strings.Count(logs.String(), "PUT /nope"); n != 1 {
+		t.Errorf("unknown route: logged %d times, want once: %q", n, logs.String())
+	}
+
+	// Every skip returns a nil context, so ogen has nothing of the token's to keep.
+	ctx, err = call(users, usersBinding, "x")
+	if !errors.Is(err, ogenerrors.ErrSkipServerSecurity) || ctx != nil {
+		t.Errorf("unsatisfied: ctx %v err %v, want nil ctx and a skip", ctx, err)
+	}
+}

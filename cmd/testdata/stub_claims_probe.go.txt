@@ -1,0 +1,28 @@
+package main
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestStubClaims(t *testing.T) {
+	priv := startTestJWKS(t)
+	base := startFunction(t)
+	token := mintTestJWT(t, priv, jwt.MapClaims{
+		"sub": "sub-pii-7f3a", "email": "pii-7f3a@example.test",
+		"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	req, err := http.NewRequest("PUT", base+"/v1/users/u1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	out := captureOutput(t, func() { assertAdmitted(t, req, true, "valid FAT") })
+	if strings.Contains(out, "pii-7f3a") {
+		t.Errorf("the stub wrote the caller's claims: %q", out)
+	}
+}

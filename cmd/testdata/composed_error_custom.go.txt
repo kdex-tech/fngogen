@@ -1,0 +1,28 @@
+package main
+
+import (
+	"context"
+	"net/http"
+
+	"function/api"
+
+	"github.com/ogen-go/ogen/ogenerrors"
+)
+
+func NewHandler() api.Handler { return &defaultHandler{} }
+
+// An author's api.WithErrorHandler, which fngogen 0.8.0 refuses to generate
+// over: the generated handler, applied last, replaces it.
+func ServerOptions() []api.ServerOption {
+	return []api.ServerOption{api.WithErrorHandler(func(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
+		w.Header().Set("X-Author-Handler", "options")
+		ogenerrors.DefaultErrorHandler(ctx, w, r, err)
+	})}
+}
+
+func init() {
+	NonSecurityErrorHandler = func(_ context.Context, w http.ResponseWriter, _ *http.Request, err error) {
+		w.WriteHeader(http.StatusTeapot)
+		_, _ = w.Write([]byte("author: " + err.Error()))
+	}
+}

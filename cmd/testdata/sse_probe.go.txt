@@ -1,0 +1,85 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"function/api"
+)
+
+type streamingHandler struct{ *defaultRawHandler }
+
+func (streamingHandler) GenV1EventsGet(ctx context.Context, w http.ResponseWriter) error {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	for i := 0; i < 3; i++ {
+		if _, err := fmt.Fprintf(w, "data: %d\n\n", i); err != nil {
+			return err
+		}
+		if err := rc.Flush(); err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	return nil
+}
+
+type stubSecurity struct{}
+
+func (stubSecurity) HandleBearer(ctx context.Context, _ api.OperationName, t api.Bearer) (context.Context, error) {
+	if t.Token != "good" {
+		return nil, errors.New("bad token")
+	}
+	return ctx, nil
+}
+
+func TestSSE(t *testing.T) {
+	srv, err := api.NewServer(NewHandler(), streamingHandler{&defaultRawHandler{}}, stubSecurity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/v1/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("no token: got %d, want 401", resp.StatusCode)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/events", nil)
+	req.Header.Set("Authorization", "Bearer good")
+	start := time.Now()
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if ct := resp.Header.Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("content type %q", ct)
+	}
+	sc := bufio.NewScanner(resp.Body)
+	for sc.Scan() {
+		if sc.Text() == "data: 0" {
+			if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+				t.Fatalf("first event arrived after %v: the stream is buffered", elapsed)
+			}
+			return
+		}
+	}
+	t.Fatal("no event received")
+}

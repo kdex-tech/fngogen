@@ -1,0 +1,51 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestForbidden(t *testing.T) {
+	priv := startTestJWKS(t)
+	base := startFunction(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  int
+	}{
+		{"no token", "", http.StatusUnauthorized},
+		{"bad signature", mintTestJWT(t, other, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": exp}), http.StatusUnauthorized},
+		{"expired", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(-time.Hour).Unix()}), http.StatusUnauthorized},
+		{"malformed entitlements claim", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": 1, "exp": exp}), http.StatusUnauthorized},
+		{"lacks the entitlements", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo"}, "exp": exp}), http.StatusForbidden},
+		{"no entitlements", mintTestJWT(t, priv, jwt.MapClaims{"exp": exp}), http.StatusForbidden},
+		{"holds the entitlements", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": exp}), http.StatusInternalServerError},
+	} {
+		req, err := http.NewRequest("PUT", base+"/v1/users/u1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+	}
+}

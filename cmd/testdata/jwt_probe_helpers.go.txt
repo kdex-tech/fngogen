@@ -1,0 +1,128 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func startTestJWKS(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := base64.RawURLEncoding.EncodeToString
+	jwks := fmt.Sprintf(`{"keys":[{"kty":"EC","crv":"P-256","kid":"k","alg":"ES256","use":"sig","x":%q,"y":%q}]}`,
+		b64(priv.X.FillBytes(make([]byte, 32))), b64(priv.Y.FillBytes(make([]byte, 32))))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(jwks))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("AUDIENCE", "https://fn.example.test")
+	t.Setenv("ISSUER", "https://host.example.test")
+	t.Setenv("JWKS_URL", srv.URL)
+	return priv
+}
+
+func mintTestJWT(t *testing.T, priv *ecdsa.PrivateKey, extra jwt.MapClaims) string {
+	t.Helper()
+	claims := jwt.MapClaims{
+		"sub": "alice", "aud": "https://fn.example.test", "iss": "https://host.example.test",
+		"iat": time.Now().Unix(),
+	}
+	for k, v := range extra {
+		claims[k] = v
+	}
+	tok := jwt.NewWithClaims(jwt.SigningMethodES256, claims)
+	tok.Header["kid"] = "k"
+	signed, err := tok.SignedString(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signed
+}
+
+// startFunction runs the generated main() on a free port and returns its base
+// URL once it accepts connections. Call startTestJWKS first.
+func startFunction(t *testing.T) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	_ = l.Close()
+	t.Setenv("PORT", fmt.Sprint(l.Addr().(*net.TCPAddr).Port))
+	go main()
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		if c, err := net.Dial("tcp", addr); err == nil {
+			_ = c.Close()
+			return "http://" + addr
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("function did not start listening")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// captureOutput runs fn with os.Stdout, os.Stderr and the log package
+// redirected, and returns everything written to them.
+func captureOutput(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = w, w
+	log.SetOutput(w)
+	done := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	defer func() {
+		os.Stdout, os.Stderr = stdout, stderr
+		log.SetOutput(os.Stderr)
+	}()
+	fn()
+	_ = w.Close()
+	return <-done
+}
+
+// assertAdmitted sends req and checks security's verdict. Admitted means the
+// request reached the generated stub, which answers 500 (not implemented);
+// refused is a 401 (no valid token) or a 403 (a valid token that is not
+// permitted; TestGenerate_BearerForbiddenIs403 tells the two apart). Anything
+// else -- a 404 from a routing miss, a 400 -- is neither, so it must not count
+// as a pass for either side.
+func assertAdmitted(t *testing.T, req *http.Request, admitted bool, format string, args ...any) {
+	t.Helper()
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s: %v", fmt.Sprintf(format, args...), err)
+	}
+	_ = resp.Body.Close()
+	ok := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+	if admitted {
+		ok = resp.StatusCode == http.StatusInternalServerError
+	}
+	if !ok {
+		t.Errorf("%s: status %d (admitted=%v)", fmt.Sprintf(format, args...), resp.StatusCode, admitted)
+	}
+}

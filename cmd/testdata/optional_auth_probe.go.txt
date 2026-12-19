@@ -1,0 +1,57 @@
+package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestOptionalAuth(t *testing.T) {
+	priv := startTestJWKS(t)
+	base := startFunction(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	withEnts := func(ents ...string) string {
+		return mintTestJWT(t, priv, jwt.MapClaims{"entitlements": ents, "exp": exp})
+	}
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		path     string
+		token    string
+		admitted bool
+	}{
+		{"no token", "/v1/users/u1", "", true},
+		{"token satisfying nothing", "/v1/users/u1", withEnts("x"), true},
+		{"token satisfying the alternative", "/v1/users/u1", withEnts("a"), true},
+		{"no entitlements claim", "/v1/users/u1", mintTestJWT(t, priv, jwt.MapClaims{"exp": exp}), true},
+		{"null entitlements claim", "/v1/users/u1", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": nil, "exp": exp}), true},
+		{"bad signature", "/v1/users/u1", mintTestJWT(t, other, jwt.MapClaims{"entitlements": []string{"a"}, "exp": exp}), false},
+		// A malformed claim is an invalid token, refused outright: skipped, it
+		// would fall through to the empty alternative.
+		{"non-string element", "/v1/users/u1", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []any{"a", 1}, "exp": exp}), false},
+		{"number claim", "/v1/users/u1", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": 1, "exp": exp}), false},
+		{"object claim", "/v1/users/u1", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": map[string]any{"a": true}, "exp": exp}), false},
+		{"bool claim", "/v1/users/u1", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": true, "exp": exp}), false},
+		{"second alternative", "/v1/roles/analysts", withEnts("z"), true},
+		{"bound first alternative", "/v1/roles/analysts", withEnts("roles:analysts:update"), true},
+		{"no entitlements, no empty alternative", "/v1/roles/analysts", withEnts(), false},
+	} {
+		req, err := http.NewRequest("PUT", base+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		assertAdmitted(t, req, tc.admitted, "%s: PUT %s", tc.name, tc.path)
+	}
+}

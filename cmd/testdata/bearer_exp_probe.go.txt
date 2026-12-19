@@ -1,0 +1,49 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	entitlements "github.com/kdex-tech/entitlements/go"
+	"github.com/ogen-go/ogen/ogenerrors"
+
+	"function/api"
+)
+
+func TestBearerExp(t *testing.T) {
+	priv := startTestJWKS(t)
+	s := NewSecurity()
+
+	mint := func(exp any, setExp bool) string {
+		claims := jwt.MapClaims{"entitlements": []string{"foo", "bar"}}
+		if setExp {
+			claims["exp"] = exp
+		}
+		return mintTestJWT(t, priv, claims)
+	}
+	// The context bindRequestPlaceholders gives the handler for this request.
+	ctx := context.WithValue(context.Background(), routeKeyContextKey{}, "PUT /v1/users/{id}")
+	ctx = context.WithValue(ctx, bindingContextKey{}, entitlements.Binding{"id": "u1"})
+
+	for _, tc := range []struct {
+		name     string
+		token    string
+		accepted bool
+	}{
+		{"valid exp", mint(time.Now().Add(time.Hour).Unix(), true), true},
+		{"no exp", mint(nil, false), false},
+		{"exp 0", mint(0, true), false},
+		{"expired", mint(time.Now().Add(-time.Hour).Unix(), true), false},
+	} {
+		_, err := s.HandleBearer(ctx, "op", api.Bearer{Token: tc.token})
+		if got := err == nil; got != tc.accepted {
+			t.Errorf("%s: accepted=%v, want %v (err: %v)", tc.name, got, tc.accepted, err)
+		}
+		if errors.Is(err, ogenerrors.ErrSkipServerSecurity) {
+			t.Errorf("%s: an invalid token was skipped, not refused", tc.name)
+		}
+	}
+}

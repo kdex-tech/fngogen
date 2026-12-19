@@ -1,0 +1,28 @@
+package main
+
+import (
+	"testing"
+	"time"
+)
+
+func TestEnvSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  time.Duration
+	}{
+		{"", 20 * time.Second},
+		{"0", 0},
+		{"300", 300 * time.Second},
+		{"301", 20 * time.Second},
+		{"9223372036", 20 * time.Second},
+		{"9223372037", 20 * time.Second},
+		{"99999999999999999999", 20 * time.Second},
+		{"-1", 20 * time.Second},
+		{"20s", 20 * time.Second},
+	} {
+		t.Setenv("SHUTDOWN_GRACE_SECONDS", tc.value)
+		if got := envSeconds("SHUTDOWN_GRACE_SECONDS", 20, 300); got != tc.want {
+			t.Errorf("SHUTDOWN_GRACE_SECONDS=%q: %s, want %s", tc.value, got, tc.want)
+		}
+	}
+}

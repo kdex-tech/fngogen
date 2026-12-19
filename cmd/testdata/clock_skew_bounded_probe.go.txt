@@ -1,0 +1,42 @@
+package main
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	entitlements "github.com/kdex-tech/entitlements/go"
+
+	"function/api"
+)
+
+func TestClockSkewBounded(t *testing.T) {
+	priv := startTestJWKS(t)
+	ctx := context.WithValue(context.Background(), routeKeyContextKey{}, "PUT /v1/users/{id}")
+	ctx = context.WithValue(ctx, bindingContextKey{}, entitlements.Binding{"id": "u1"})
+	expiredAgo := func(d time.Duration) string {
+		return mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(-d).Unix()})
+	}
+	for _, tc := range []struct {
+		name, skew string
+		ago        time.Duration
+		accepted   bool
+	}{
+		{"default: expired beyond 30s", "", time.Minute, false},
+		{"default: expired inside 30s", "", 20 * time.Second, true},
+		{"9223372036 falls back to the default", "9223372036", time.Hour, false},
+		{"9223372037 falls back to the default", "9223372037", 20 * time.Second, true},
+		{"301 falls back to the default", "301", 200 * time.Second, false},
+		{"300 is accepted", "300", 200 * time.Second, true},
+		{"negative falls back to the default", "-5", 20 * time.Second, true},
+		{"unparsable falls back to the default", "5m", 200 * time.Second, false},
+	} {
+		t.Setenv("CLOCK_SKEW_SECONDS", tc.skew)
+		s := NewSecurity()
+		_, err := s.HandleBearer(ctx, "op", api.Bearer{Token: expiredAgo(tc.ago)})
+		if got := err == nil; got != tc.accepted {
+			t.Errorf("%s: expired %s ago: accepted=%v, want %v (err: %v)", tc.name, tc.ago, got, tc.accepted, err)
+		}
+	}
+}

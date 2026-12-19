@@ -1,0 +1,94 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	entitlements "github.com/kdex-tech/entitlements/go"
+
+	"function/api"
+)
+
+func TestEmptyJWKS(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := base64.RawURLEncoding.EncodeToString
+	good := fmt.Sprintf(`{"keys":[{"kty":"EC","crv":"P-256","kid":"k","alg":"ES256","use":"sig","x":%q,"y":%q}]}`,
+		b64(priv.X.FillBytes(make([]byte, 32))), b64(priv.Y.FillBytes(make([]byte, 32))))
+	var served atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(served.Load().(string)))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("AUDIENCE", "https://fn.example.test")
+	t.Setenv("ISSUER", "https://host.example.test")
+	t.Setenv("JWKS_URL", srv.URL)
+
+	claims := jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(time.Hour).Unix()}
+	token := mintTestJWT(t, priv, claims)
+	unknownKID := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
+		"sub": "alice", "aud": "https://fn.example.test", "iss": "https://host.example.test",
+		"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	unknownKID.Header["kid"] = "unknown"
+	unknown, err := unknownKID.SignedString(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.WithValue(context.Background(), routeKeyContextKey{}, "PUT /v1/users/{id}")
+	ctx = context.WithValue(ctx, bindingContextKey{}, entitlements.Binding{"id": "u1"})
+	call := func(s *security, token string) error {
+		_, err := s.HandleBearer(ctx, "op", api.Bearer{Token: token})
+		return err
+	}
+
+	unusable := []struct{ name, jwks string }{
+		{"empty", `{"keys":[]}`},
+		{"no keys member", `{}`},
+		{"every key dropped", `{"keys":[{"kty":"oct","kid":"hs","alg":"HS256","k":"c2VjcmV0"}]}`},
+	}
+	for _, tc := range unusable {
+		served.Store(good)
+		s := NewSecurity()
+		if err := call(s, token); err != nil {
+			t.Fatalf("%s: before the refresh: %v", tc.name, err)
+		}
+		served.Store(tc.jwks)
+		// An unknown kid refreshes at once: the rate limit starts armed.
+		if err := call(s, unknown); err == nil {
+			t.Fatalf("%s: a token with an unknown kid was accepted", tc.name)
+		}
+		if err := call(s, token); err != nil {
+			t.Errorf("%s: after a refresh returning %s, a valid token is refused: %v", tc.name, tc.jwks, err)
+		}
+	}
+
+	served.Store(unusable[0].jwks)
+	base := startFunction(t)
+	req, err := http.NewRequest("PUT", base+"/v1/users/u1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Errorf("empty JWKS at startup: status %d, Retry-After %q; want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+}
