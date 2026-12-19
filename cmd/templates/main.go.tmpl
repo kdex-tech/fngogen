@@ -403,7 +403,10 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 		fmt.Println("[DEBUG] claims", claims)
 	}
 
-	if _, ok := claims["sub"].(string); !ok {
+	// An empty or blank subject is never a valid principal (RFC 7519
+	// §4.1.2): a handler keying per-person state on it would put every such
+	// token in one shared bucket. See kdex-tech/fngogen#32.
+	if sub, ok := claims["sub"].(string); !ok || strings.TrimSpace(sub) == "" {
 		return nil, false, fmt.Errorf("missing required claim: sub")
 	}
 

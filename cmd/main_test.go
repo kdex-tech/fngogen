@@ -925,6 +925,64 @@ func TestBearerExp(t *testing.T) {
 	runProbe(t, "bearer_exp", probe)
 }
 
+// TestGenerate_BearerRefusesEmptySub is kdex-tech/fngogen#32: an empty or
+// whitespace-only `sub` is never a valid principal (RFC 7519 §4.1.2), so the
+// generated security must refuse it as it refuses a missing one: a hard error,
+// never a skip that could fall through to an anonymous alternative. Each
+// token is otherwise valid and satisfies the operation.
+func TestGenerate_BearerRefusesEmptySub(t *testing.T) {
+	generateFixture(t, "t41", "../../test-fixtures/openapi-spec-bearer.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	entitlements "github.com/kdex-tech/entitlements/go"
+	"github.com/ogen-go/ogen/ogenerrors"
+
+	"function/api"
+)
+
+func TestBearerSub(t *testing.T) {
+	priv := startTestJWKS(t)
+	s := NewSecurity()
+	ctx := context.WithValue(context.Background(), routeKeyContextKey{}, "PUT /v1/users/{id}")
+	ctx = context.WithValue(ctx, bindingContextKey{}, entitlements.Binding{"id": "u1"})
+
+	mint := func(sub any) string {
+		claims := jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(time.Hour).Unix()}
+		claims["sub"] = sub
+		return mintTestJWT(t, priv, claims)
+	}
+	for _, tc := range []struct {
+		name     string
+		token    string
+		accepted bool
+	}{
+		{"sub", mint("alice"), true},
+		{"empty sub", mint(""), false},
+		{"blank sub", mint(" \t "), false},
+		{"non-string sub", mint(42), false},
+	} {
+		_, err := s.HandleBearer(ctx, "op", api.Bearer{Token: tc.token})
+		if got := err == nil; got != tc.accepted {
+			t.Errorf("%s: accepted=%v, want %v (err: %v)", tc.name, got, tc.accepted, err)
+		}
+		if errors.Is(err, ogenerrors.ErrSkipServerSecurity) {
+			t.Errorf("%s: an invalid token was skipped, not refused", tc.name)
+		}
+	}
+}
+`
+	runProbe(t, "bearer_sub", probe)
+}
+
 // TestGenerate_BearerBindsRequirementPlaceholders is kdex-tech/fngogen#15: the
 // generated security must bind each {placeholder} in an operation's
 // requirements from the request -- the op's x-entitlement-binding chain, else
