@@ -827,6 +827,72 @@ func TestEntryPoint_GeneratesOffline(t *testing.T) {
 	assert.Equal(t, ogenVersion, moduleVersion(t, root, "github.com/ogen-go/ogen"))
 }
 
+// TestEntryPoint_RunsUnderPOSIXShells is kdex-tech/fngogen#24: the script is
+// #!/bin/sh. dash has no `source`, and its echo turns the two characters \n
+// of a JSON escape into a newline, which corrupts the spec. The image runs
+// busybox ash. Each run leaves nothing in TMPDIR.
+func TestEntryPoint_RunsUnderPOSIXShells(t *testing.T) {
+	raw, err := os.ReadFile("../test-fixtures/openapi-spec.json")
+	require.NoError(t, err)
+	var spec map[string]any
+	require.NoError(t, json.Unmarshal(raw, &spec))
+	spec["info"].(map[string]any)["description"] = `first line\nsecond line, "quoted", 	 tab`
+	escaped, err := json.Marshal(spec)
+	require.NoError(t, err)
+	require.Contains(t, string(escaped), `\\n`, "the spec must carry a backslash escape")
+	specPath := filepath.Join(t.TempDir(), "openapi-spec.json")
+	require.NoError(t, os.WriteFile(specPath, escaped, 0644))
+
+	for _, shell := range []string{"dash", "busybox sh"} {
+		t.Run(shell, func(t *testing.T) {
+			if _, err := exec.LookPath(strings.Fields(shell)[0]); err != nil {
+				t.Skipf("%s is not installed", shell)
+			}
+			root := newEntryPointModule(t, "")
+			tmp := t.TempDir()
+			log, err := runEntryPointUnder(t, shell, root, specPath, "", "TMPDIR="+tmp)
+			require.NoError(t, err, log)
+			assert.Contains(t, log, "generating with ogen-"+ogenVersion)
+			left, err := os.ReadDir(tmp)
+			require.NoError(t, err)
+			assert.Empty(t, left, "entry-point.sh left files in TMPDIR")
+		})
+	}
+}
+
+// TestEntryPoint_EnvCannotLowerTheEntitlementsFloor: the caller's .env is
+// sourced, so it must not be able to lower ENTITLEMENTS_MIN_VERSION below
+// what the generated code needs. See kdex-tech/fngogen#24.
+func TestEntryPoint_EnvCannotLowerTheEntitlementsFloor(t *testing.T) {
+	root := newEntryPointModule(t, "v0.6.0")
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".env"), []byte("ENTITLEMENTS_MIN_VERSION=v0.6.0\nENTITLEMENTS_MODULE=example.com/not-entitlements\n"), 0644))
+	log, err := runEntryPointResult(t, root, "../test-fixtures/openapi-spec-bearer.json")
+	require.NoError(t, err, log)
+	assert.Equal(t, "v0.7.0", entitlementsVersion(t, root))
+}
+
+// TestEntryPoint_FailsWhenTheOgenLookupFails is kdex-tech/fngogen#16 and #24:
+// `go list` for ogen swallowed every failure and fell back to the pinned
+// version, so an unrelated failure changed which ogen generated. Only "not a
+// known dependency" falls back; any other failure stops the generation,
+// saying why, and leaves nothing in TMPDIR.
+func TestEntryPoint_FailsWhenTheOgenLookupFails(t *testing.T) {
+	root := newEntryPointModule(t, "")
+	goMod := filepath.Join(root, "go.mod")
+	src, err := os.ReadFile(goMod)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(goMod, append(src, []byte("\nnot a directive\n")...), 0644))
+
+	tmp := t.TempDir()
+	log, err := runEntryPointWith(t, root, "../test-fixtures/openapi-spec.json", "", "TMPDIR="+tmp)
+	require.Error(t, err, log)
+	assert.Contains(t, log, "entry-point: go list github.com/ogen-go/ogen failed")
+	assert.NotContains(t, log, "generating with", "no ogen may run after the lookup failed")
+	left, err := os.ReadDir(tmp)
+	require.NoError(t, err)
+	assert.Empty(t, left, "entry-point.sh left files in TMPDIR")
+}
+
 // TestOgenVersion_MatchesGoMod: fngogen's pinned ogen is recorded twice, as
 // the tool directive in go.mod (which Dependabot bumps, and the Dockerfile
 // installs) and as ogenVersion (which entry-point.sh reads through `fngogen
@@ -957,6 +1023,13 @@ func runEntryPointResult(t *testing.T, root, specPath string) (string, error) {
 // environment for the script.
 func runEntryPointWith(t *testing.T, root, specPath, ogenPin string, env ...string) (string, error) {
 	t.Helper()
+	return runEntryPointUnder(t, "bash", root, specPath, ogenPin, env...)
+}
+
+// runEntryPointUnder is runEntryPointWith with the script run by shell, a
+// command line such as "dash" or "busybox sh".
+func runEntryPointUnder(t *testing.T, shell, root, specPath, ogenPin string, env ...string) (string, error) {
+	t.Helper()
 	bin := t.TempDir()
 	build := exec.Command("go", "build", "-o", filepath.Join(bin, "fngogen"), ".")
 	if ogenPin != "" {
@@ -975,7 +1048,8 @@ func runEntryPointWith(t *testing.T, root, specPath, ogenPin string, env ...stri
 	spec, err := os.ReadFile(specPath)
 	require.NoError(t, err)
 
-	ep := inDir(root, "bash", mustAbs(t, "../entry-point.sh"))
+	shellArgs := strings.Fields(shell)
+	ep := inDir(root, shellArgs[0], append(shellArgs[1:], mustAbs(t, "../entry-point.sh"))...)
 	ep.Env = append(os.Environ(),
 		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
 		"WORKDIR="+root,
