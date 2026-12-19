@@ -23,7 +23,7 @@ import (
 // gets a never-overwritten custom_server.go whose ServerConfig hook main.go
 // calls on the *http.Server before it listens.
 func TestGenerate_CustomServerScaffolded(t *testing.T) {
-	generateFixture(t, "t21", "../../test-fixtures/openapi-spec.json")
+	generateFixture(t, "openapi-spec.json")
 
 	customServer, err := os.ReadFile("cmd/custom_server.go")
 	require.NoError(t, err)
@@ -39,7 +39,7 @@ func TestGenerate_CustomServerScaffolded(t *testing.T) {
 }
 
 func TestGenerate_CustomServerNotOverwritten(t *testing.T) {
-	generateFixture(t, "t22", "../../test-fixtures/openapi-spec.json")
+	generateFixture(t, "openapi-spec.json")
 
 	const edited = "package main\n\nimport \"net/http\"\n\n// edited by the function author\nfunc ServerConfig(srv *http.Server) {}\n"
 	require.NoError(t, os.WriteFile("cmd/custom_server.go", []byte(edited), 0644))
@@ -116,7 +116,7 @@ func (streams) GenV1EventsRawGet(ctx context.Context, w http.ResponseWriter) err
 // listener stops accepting, a stream that watches ShuttingDown() ends at once,
 // and a stream that ignores it is cut off when the grace expires (exit 1).
 func TestGeneratedServer_GracefulShutdown(t *testing.T) {
-	generateFixture(t, "t23", "../../test-fixtures/openapi-spec-sse.json")
+	generateFixture(t, "openapi-spec-sse.json")
 	require.NoError(t, os.WriteFile("cmd/custom.go", []byte(shutdownCustom), 0644))
 	require.NoError(t, os.WriteFile("cmd/custom_raw.go", []byte(shutdownCustomRaw), 0644))
 	bin := filepath.Join(t.TempDir(), "fn")

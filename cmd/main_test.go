@@ -11,166 +11,57 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+// TestMain removes the ogen binary ogenBinary built, so the run leaves no
+// state behind.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if ogenBin != "" {
+		_ = os.RemoveAll(filepath.Dir(ogenBin))
+	}
+	os.Exit(code)
+}
+
 func Test_run(t *testing.T) {
-	if _, err := os.Stat("../tmp"); err != nil {
-		if err := os.MkdirAll("../tmp", 0755); err != nil {
-			t.Fatalf("failed to create tmp dir: %v", err)
-		}
-	}
-
-	currentDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Could not get current directory: %v\n", err)
-	}
-
 	tests := []struct {
 		name      string
 		openapi   string
-		workDir   string
 		targetDir string
 	}{
-		{
-			name:    "default target dir",
-			openapi: `../../test-fixtures/openapi-spec.json`,
-			workDir: "t1",
-		},
-		{
-			name:      "non-default target dir",
-			openapi:   `../../test-fixtures/openapi-spec.json`,
-			workDir:   "t2",
-			targetDir: "test",
-		},
-		{
-			name:    "with content-less response",
-			openapi: `../../test-fixtures/openapi-spec-contentless.json`,
-			workDir: "t9",
-		},
-		{
-			name:    "with bearer security",
-			openapi: `../../test-fixtures/openapi-spec-bearer.json`,
-			workDir: "t3",
-		},
-		{
-			name:    "with bearer security 2",
-			openapi: `../../test-fixtures/openapi-spec-bearer-2.json`,
-			workDir: "t4",
-		},
-		{
-			name:    "with oauth2 security",
-			openapi: `../../test-fixtures/openapi-spec-oauth2.json`,
-			workDir: "t5",
-		},
-		{
-			name:    "with apiKey security - cookie",
-			openapi: `../../test-fixtures/openapi-spec-apikey-cookie.json`,
-			workDir: "t6",
-		},
-		{
-			name:    "with apiKey security - header",
-			openapi: `../../test-fixtures/openapi-spec-apikey-header.json`,
-			workDir: "t7",
-		},
-		{
-			name:    "with apiKey security - query",
-			openapi: `../../test-fixtures/openapi-spec-apikey-query.json`,
-			workDir: "t8",
-		},
+		{name: "default target dir", openapi: "openapi-spec.json"},
+		{name: "non-default target dir", openapi: "openapi-spec.json", targetDir: "test"},
+		{name: "with content-less response", openapi: "openapi-spec-contentless.json"},
+		{name: "with bearer security", openapi: "openapi-spec-bearer.json"},
+		{name: "with bearer security 2", openapi: "openapi-spec-bearer-2.json"},
+		{name: "with oauth2 security", openapi: "openapi-spec-oauth2.json"},
+		{name: "with apiKey security - cookie", openapi: "openapi-spec-apikey-cookie.json"},
+		{name: "with apiKey security - header", openapi: "openapi-spec-apikey-header.json"},
+		{name: "with apiKey security - query", openapi: "openapi-spec-apikey-query.json"},
 		// ogen cannot generate openIdConnect, so this case only works because
 		// --prepare rewrites it to bearer first.
-		{
-			name:    "with openIdConnect security",
-			openapi: `../../test-fixtures/openapi-spec-openIdConnect.json`,
-			workDir: "t29",
-		},
+		{name: "with openIdConnect security", openapi: "openapi-spec-openIdConnect.json"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := os.Stat("../tmp/" + tt.workDir); err == nil {
-				if err := os.RemoveAll("../tmp/" + tt.workDir); err != nil {
-					t.Fatalf("failed to remove work dir: %v", err)
-				}
-			}
-			if err := os.MkdirAll("../tmp/"+tt.workDir, 0755); err != nil {
-				t.Fatalf("failed to create work dir: %v", err)
-			}
-			//defer os.RemoveAll("../tmp/" + tt.workDir)
-			err := os.Chdir("../tmp/" + tt.workDir)
-			if err != nil {
-				t.Fatalf("Could not change directory: %v\n", err)
-			}
-			defer func() {
-				_ = os.Chdir(currentDir)
-			}()
-
-			goModInit := exec.Command("go", "mod", "init", "function")
-			_, err = goModInit.Output()
-			if !assert.NoError(t, err) {
-				return
-			}
-
-			// Mirror entry-point.sh, as generateFixture does: the spec lands as
-			// openapi-spec.json and is prepared for ogen before generation.
-			// Unprepared, an apiKey or oauth2 fixture makes ogen expect a
-			// security handler the generated main.go no longer has.
-			const specFile = "openapi-spec.json"
-			spec, err := os.ReadFile(tt.openapi)
-			if !assert.NoError(t, err) {
-				return
-			}
-			if err := os.WriteFile(specFile, spec, 0644); err != nil {
-				t.Fatalf("failed to write %s: %v", specFile, err)
-			}
-			if err := run([]string{"--prepare", "--spec", specFile}); err != nil {
-				t.Fatalf("run(--prepare) error = %v", err)
-			}
-
-			generateFile := fmt.Sprintf(`package project
-
-//go:generate go run github.com/ogen-go/ogen/cmd/ogen@%s --target api --clean %s
-`, ogenVersion, specFile)
-			if err := os.WriteFile("generate.go", []byte(generateFile), 0644); err != nil {
-				t.Fatalf("failed to write generate.go: %v", err)
-			}
-
-			goGenerate := exec.Command("go", "generate", "./...")
-			out, err := goGenerate.CombinedOutput()
-			if !assert.NoError(t, err, string(out)) {
-				return
-			}
-
-			args := []string{"--spec", specFile}
+			var args []string
+			targetDir := "cmd"
 			if tt.targetDir != "" {
 				args = append(args, "--target", tt.targetDir)
+				targetDir = tt.targetDir
 			}
+			dir := generateFixture(t, tt.openapi, args...)
 
-			targetDir := tt.targetDir
-			if targetDir == "" {
-				targetDir = "cmd"
-			}
+			assert.FileExists(t, filepath.Join(dir, targetDir, "main.go"))
+			assert.FileExists(t, filepath.Join(dir, targetDir, "default.go"))
+			assert.FileExists(t, filepath.Join(dir, targetDir, "custom.go"))
 
-			if err := run(args); err != nil {
-				t.Errorf("run() error = %v", err)
-				return
-			}
-
-			goModTidy := exec.Command("go", "mod", "tidy")
-			out, err = goModTidy.CombinedOutput()
-			if !assert.NoError(t, err, string(out)) {
-				return
-			}
-
-			assert.FileExists(t, targetDir+"/main.go")
-			assert.FileExists(t, targetDir+"/default.go")
-			assert.FileExists(t, targetDir+"/custom.go")
-
-			goBuild := exec.Command("go", "build", "./...")
-			out, err = goBuild.CombinedOutput()
+			out, err := inDir(dir, "go", "build", "./...").CombinedOutput()
 			assert.NoError(t, err, string(out))
 		})
 	}
@@ -181,94 +72,71 @@ func Test_run(t *testing.T) {
 // exchange support: a downstream handler/Exchange() call reads it back via
 // RequestTokenFromContext).
 func TestGenerate_BearerHandlerFlowsRawToken(t *testing.T) {
-	if _, err := os.Stat("../tmp"); err != nil {
-		if err := os.MkdirAll("../tmp", 0755); err != nil {
-			t.Fatalf("failed to create tmp dir: %v", err)
-		}
-	}
+	dir := generateFixture(t, "openapi-spec-bearer.json")
 
-	currentDir, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("Could not get current directory: %v\n", err)
-	}
+	generated, err := os.ReadFile(filepath.Join(dir, "cmd", "main.go"))
+	require.NoError(t, err)
+	out := string(generated)
 
-	workDir := "t10"
-	if _, err := os.Stat("../tmp/" + workDir); err == nil {
-		if err := os.RemoveAll("../tmp/" + workDir); err != nil {
-			t.Fatalf("failed to remove work dir: %v", err)
-		}
-	}
-	if err := os.MkdirAll("../tmp/"+workDir, 0755); err != nil {
-		t.Fatalf("failed to create work dir: %v", err)
-	}
-	if err := os.Chdir("../tmp/" + workDir); err != nil {
-		t.Fatalf("Could not change directory: %v\n", err)
-	}
-	defer func() {
-		_ = os.Chdir(currentDir)
-	}()
-
-	goModInit := exec.Command("go", "mod", "init", "function")
-	if _, err := goModInit.Output(); !assert.NoError(t, err) {
-		return
-	}
-
-	openapi := "../../test-fixtures/openapi-spec-bearer.json"
-	generateFile := fmt.Sprintf(`package project
-
-//go:generate go run github.com/ogen-go/ogen/cmd/ogen@%s --target api --clean %s
-`, ogenVersion, openapi)
-	if err := os.WriteFile("generate.go", []byte(generateFile), 0644); err != nil {
-		t.Fatalf("failed to write generate.go: %v", err)
-	}
-
-	goGenerate := exec.Command("go", "generate", "./...")
-	out, err := goGenerate.CombinedOutput()
-	if !assert.NoError(t, err, string(out)) {
-		return
-	}
-
-	if err := run([]string{"--spec", openapi}); err != nil {
-		t.Fatalf("run() error = %v", err)
-	}
-
-	generated, err := os.ReadFile("cmd/main.go")
-	if !assert.NoError(t, err) {
-		return
-	}
-	out2 := string(generated)
-
-	assert.Contains(t, out2, "RequestTokenContextKey ContextKey")
-	assert.Contains(t, out2, "func RequestTokenFromContext(ctx context.Context) (string, bool)")
+	assert.Contains(t, out, "RequestTokenContextKey ContextKey")
+	assert.Contains(t, out, "func RequestTokenFromContext(ctx context.Context) (string, bool)")
 	// HandleBearer must put the raw token into the context it returns
-	assert.Contains(t, out2, "context.WithValue(ctx, RequestTokenContextKey, t.Token)")
+	assert.Contains(t, out, "context.WithValue(ctx, RequestTokenContextKey, t.Token)")
 }
 
-// generateFixture drives the full ogen + fngogen generation for one fixture
-// into ../tmp/<workDir>, leaving the process chdir'd there (restored on
-// cleanup) so a focused generation test can read the generated files under
-// cmd/. It mirrors Test_run's per-case setup without repeating it.
-func generateFixture(t *testing.T, workDir, fixture string, runArgs ...string) {
-	t.Helper()
-	if err := os.MkdirAll("../tmp", 0755); err != nil {
-		t.Fatalf("failed to create tmp dir: %v", err)
-	}
-	currentDir, err := os.Getwd()
+// fixturesDir is test-fixtures/, resolved before any test changes directory.
+var fixturesDir = func() string {
+	wd, err := os.Getwd()
 	if err != nil {
-		t.Fatalf("Could not get current directory: %v", err)
+		panic(err)
 	}
-	if _, err := os.Stat("../tmp/" + workDir); err == nil {
-		if err := os.RemoveAll("../tmp/" + workDir); err != nil {
-			t.Fatalf("failed to remove work dir: %v", err)
+	return filepath.Join(wd, "..", "test-fixtures")
+}()
+
+var (
+	ogenBinOnce sync.Once
+	ogenBin     string
+	ogenBinErr  error
+)
+
+// ogenBinary builds, once per test run, the ogen fngogen pins (the tool in
+// go.mod), as the image installs it: generation then needs no network.
+func ogenBinary(t *testing.T) string {
+	t.Helper()
+	ogenBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "fngogen-ogen-")
+		if err != nil {
+			ogenBinErr = err
+			return
 		}
+		ogenBin = filepath.Join(dir, "ogen-"+ogenVersion)
+		// From the repository, whose go.mod has the ogen tool: the test may
+		// already be in a generated module.
+		build := inDir(filepath.Dir(fixturesDir), "go", "build", "-o", ogenBin, "github.com/ogen-go/ogen/cmd/ogen")
+		if out, err := build.CombinedOutput(); err != nil {
+			ogenBinErr = fmt.Errorf("build ogen: %v\n%s", err, out)
+		}
+	})
+	if ogenBinErr != nil {
+		t.Fatal(ogenBinErr)
 	}
-	if err := os.MkdirAll("../tmp/"+workDir, 0755); err != nil {
-		t.Fatalf("failed to create work dir: %v", err)
+	return ogenBin
+}
+
+// generateFixture drives the full ogen + fngogen generation for the named
+// fixture of test-fixtures/ into a fresh t.TempDir(), as entry-point.sh does,
+// and leaves the test in that directory (t.Chdir, restored on cleanup) so it
+// can read the generated files under cmd/. It returns the directory. Only the
+// in-process run() needs the chdir; every command runs with cmd.Dir. See
+// kdex-tech/fngogen#22.
+func generateFixture(t *testing.T, fixture string, runArgs ...string) string {
+	t.Helper()
+	dir := t.TempDir()
+	spec, err := os.ReadFile(filepath.Join(fixturesDir, fixture))
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
 	}
-	if err := os.Chdir("../tmp/" + workDir); err != nil {
-		t.Fatalf("Could not change directory: %v", err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(currentDir) })
+	t.Chdir(dir)
 
 	// The module that owns the head: `function`, or the one -api-import
 	// implies, so the generated imports resolve and the result builds.
@@ -278,37 +146,48 @@ func generateFixture(t *testing.T, workDir, fixture string, runArgs ...string) {
 			module = strings.TrimSuffix(runArgs[i+1], "/api")
 		}
 	}
-	if _, err := exec.Command("go", "mod", "init", module).Output(); err != nil {
-		t.Fatalf("go mod init: %v", err)
+	if out, err := inDir(dir, "go", "mod", "init", module).CombinedOutput(); err != nil {
+		t.Fatalf("go mod init: %v\n%s", err, out)
 	}
 	// Mirror entry-point.sh: the spec lands as openapi-spec.json, is prepared
-	// for ogen, then ogen and fngogen run over it.
-	spec, err := os.ReadFile(fixture)
-	if err != nil {
-		t.Fatalf("read fixture: %v", err)
-	}
-	if err := os.WriteFile("openapi-spec.json", spec, 0644); err != nil {
+	// for ogen, then the pinned ogen and fngogen run over it, and the module
+	// requires the generator's ogen runtime.
+	if err := os.WriteFile(filepath.Join(dir, "openapi-spec.json"), spec, 0644); err != nil {
 		t.Fatalf("write openapi-spec.json: %v", err)
 	}
 	if err := run([]string{"--prepare", "--spec", "openapi-spec.json"}); err != nil {
 		t.Fatalf("run(--prepare) error = %v", err)
 	}
-	generateFile := `package project
-
-//go:generate go run github.com/ogen-go/ogen/cmd/ogen@` + ogenVersion + ` --target api --clean openapi-spec.json
-`
-	if err := os.WriteFile("generate.go", []byte(generateFile), 0644); err != nil {
-		t.Fatalf("failed to write generate.go: %v", err)
-	}
-	if out, err := exec.Command("go", "generate", "./...").CombinedOutput(); err != nil {
-		t.Fatalf("go generate: %v\n%s", err, out)
+	if out, err := inDir(dir, ogenBinary(t), "--target", "api", "--clean", "openapi-spec.json").CombinedOutput(); err != nil {
+		t.Fatalf("ogen: %v\n%s", err, out)
 	}
 	if err := run(append([]string{"--spec", "openapi-spec.json"}, runArgs...)); err != nil {
 		t.Fatalf("run() error = %v", err)
 	}
-	if out, err := exec.Command("go", "mod", "tidy").CombinedOutput(); err != nil {
+	if out, err := inDir(dir, "go", "get", "github.com/ogen-go/ogen@"+ogenVersion).CombinedOutput(); err != nil {
+		t.Fatalf("go get ogen: %v\n%s", err, out)
+	}
+	if out, err := inDir(dir, "go", "mod", "tidy").CombinedOutput(); err != nil {
 		t.Fatalf("go mod tidy: %v\n%s", err, out)
 	}
+	return dir
+}
+
+// TestGenerateFixture_LeavesNoState is kdex-tech/fngogen#22: generation runs
+// in a t.TempDir(), never in a hand-numbered ../tmp/tNN shared across runs.
+func TestGenerateFixture_LeavesNoState(t *testing.T) {
+	repoTmp, err := filepath.Abs("../tmp")
+	require.NoError(t, err)
+	var dir string
+	t.Run("generate", func(t *testing.T) {
+		dir = generateFixture(t, "openapi-spec.json")
+		assert.FileExists(t, filepath.Join(dir, "cmd", "main.go"))
+		assert.False(t, strings.HasPrefix(dir, repoTmp), "generated under the repository's tmp/: %s", dir)
+	})
+	assert.NoDirExists(t, dir, "the generation outlived its test")
+	wd, err := os.Getwd()
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Dir(fixturesDir), filepath.Dir(wd), "the test's directory was not restored")
 }
 
 // TestGenerate_SecurityExposesServerOptionsSeam asserts that when a spec
@@ -320,7 +199,7 @@ func generateFixture(t *testing.T, workDir, fixture string, runArgs ...string) {
 // emitted only NewServer(NewHandler(), NewSecurity()), with nowhere to pass an
 // option. See kdex-tech/fngogen#7.
 func TestGenerate_SecurityExposesServerOptionsSeam(t *testing.T) {
-	generateFixture(t, "t11", "../../test-fixtures/openapi-spec-bearer.json")
+	generateFixture(t, "openapi-spec-bearer.json")
 
 	mainSrc, err := os.ReadFile("cmd/main.go")
 	if !assert.NoError(t, err) {
@@ -349,7 +228,7 @@ func TestGenerate_SecurityExposesServerOptionsSeam(t *testing.T) {
 // the existing options seam — and custom.go gains no ServerOptions hook. See
 // kdex-tech/fngogen#7.
 func TestGenerate_NoSecurityOmitsServerOptionsSeam(t *testing.T) {
-	generateFixture(t, "t12", "../../test-fixtures/openapi-spec.json")
+	generateFixture(t, "openapi-spec.json")
 
 	mainSrc, err := os.ReadFile("cmd/main.go")
 	if !assert.NoError(t, err) {
@@ -438,7 +317,7 @@ func Test_parseParamsAndStringifyFields(t *testing.T) {
 // RawHandler, which main.go must pass to api.NewServer, and whose constructor
 // lives in its own never-overwritten custom_raw.go.
 func TestGenerate_SSEBuilds(t *testing.T) {
-	generateFixture(t, "t13", "../../test-fixtures/openapi-spec-sse.json")
+	generateFixture(t, "openapi-spec-sse.json")
 
 	mainSrc, err := os.ReadFile("cmd/main.go")
 	if !assert.NoError(t, err) {
@@ -469,7 +348,7 @@ func TestGenerate_SSEBuilds(t *testing.T) {
 // TestGenerate_SSEWithSecurityBuilds covers the raw handler alongside the
 // generated security handler and the ServerOptions seam (#7).
 func TestGenerate_SSEWithSecurityBuilds(t *testing.T) {
-	generateFixture(t, "t14", "../../test-fixtures/openapi-spec-sse-bearer.json")
+	generateFixture(t, "openapi-spec-sse-bearer.json")
 
 	mainSrc, err := os.ReadFile("cmd/main.go")
 	if !assert.NoError(t, err) {
@@ -490,7 +369,7 @@ func TestGenerate_SSEWithSecurityBuilds(t *testing.T) {
 // running security before raw handlers or breaks flushing through its
 // response-writer wrapper. See kdex-tech/fngogen#9.
 func TestGenerate_SSEStreamsLiveAndIsGated(t *testing.T) {
-	generateFixture(t, "t15", "../../test-fixtures/openapi-spec-sse-bearer.json")
+	generateFixture(t, "openapi-spec-sse-bearer.json")
 
 	probe := `package main
 
@@ -584,7 +463,7 @@ func TestSSE(t *testing.T) {
 // TestGenerate_NoSSEOmitsRawHandler guards #9's backward compatibility: a spec
 // with no event-stream response generates exactly as before.
 func TestGenerate_NoSSEOmitsRawHandler(t *testing.T) {
-	generateFixture(t, "t16", "../../test-fixtures/openapi-spec.json")
+	generateFixture(t, "openapi-spec.json")
 
 	mainSrc, err := os.ReadFile("cmd/main.go")
 	if !assert.NoError(t, err) {
@@ -599,7 +478,7 @@ func TestGenerate_NoSSEOmitsRawHandler(t *testing.T) {
 // the default stub's `return nil, ...` does not compile. The stub must return
 // the zero value of whatever the result type is.
 func TestGenerate_ValueTypeResultBuilds(t *testing.T) {
-	generateFixture(t, "t17", "../../test-fixtures/openapi-spec-binary.json")
+	generateFixture(t, "openapi-spec-binary.json")
 
 	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); !assert.NoError(t, err, string(out)) {
 		return
@@ -611,7 +490,7 @@ func TestGenerate_ValueTypeResultBuilds(t *testing.T) {
 // float64, the maximum became 9223372036854776000 and ogen failed with "value
 // out of range". See TestPrepareSpec_KeepsLargeNumbersExact.
 func TestGenerate_LargeNumbersBuild(t *testing.T) {
-	generateFixture(t, "t40", "../../test-fixtures/openapi-spec-large-numbers.json")
+	generateFixture(t, "openapi-spec-large-numbers.json")
 
 	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); !assert.NoError(t, err, string(out)) {
 		return
@@ -623,7 +502,7 @@ func TestGenerate_LargeNumbersBuild(t *testing.T) {
 // or uuid.UUID, in the Handler signatures default.go's stubs copy. The stubs
 // must import those packages, or the function doesn't compile.
 func TestGenerate_FreeFormSchemasBuild(t *testing.T) {
-	generateFixture(t, "t49", "../../test-fixtures/openapi-spec-freeform.json")
+	generateFixture(t, "openapi-spec-freeform.json")
 
 	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); !assert.NoError(t, err, string(out)) {
 		return
@@ -636,7 +515,7 @@ func TestGenerate_FreeFormSchemasBuild(t *testing.T) {
 // status-code value, not an error, and an unimplemented operation must still
 // answer 500 through it.
 func TestGenerate_SharedDefaultResponseBuilds(t *testing.T) {
-	generateFixture(t, "t50", "../../test-fixtures/openapi-spec-default-response.json")
+	generateFixture(t, "openapi-spec-default-response.json")
 
 	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); !assert.NoError(t, err, string(out)) {
 		return
@@ -713,7 +592,7 @@ func readGenerated(t *testing.T) map[string]string {
 // compatibility: without -api-import every generated file imports
 // function/api, exactly as before.
 func TestGenerate_APIImportDefault(t *testing.T) {
-	generateFixture(t, "t18", "../../test-fixtures/openapi-spec-sse-bearer.json")
+	generateFixture(t, "openapi-spec-sse-bearer.json")
 	for f, src := range readGenerated(t) {
 		assert.Contains(t, src, `"function/api"`, f)
 	}
@@ -723,14 +602,11 @@ func TestGenerate_APIImportDefault(t *testing.T) {
 // including custom_raw.go, which has its own template (#9) -- imports the
 // given path, and nothing else in the output changes.
 func TestGenerate_APIImportFlag(t *testing.T) {
-	start, err := os.Getwd()
-	require.NoError(t, err)
-	generateFixture(t, "t19", "../../test-fixtures/openapi-spec-sse-bearer.json")
+	generateFixture(t, "openapi-spec-sse-bearer.json")
 	want := readGenerated(t)
-	require.NoError(t, os.Chdir(start)) // generateFixture paths are relative to cmd/
 
 	const path = "example.com/svc/head/api"
-	generateFixture(t, "t20", "../../test-fixtures/openapi-spec-sse-bearer.json", "-api-import", path)
+	generateFixture(t, "openapi-spec-sse-bearer.json", "-api-import", path)
 	got := readGenerated(t)
 
 	for _, f := range generatedFiles {
@@ -1109,7 +985,7 @@ func mustAbs(t *testing.T, p string) string {
 // operation that also admits anonymous callers, a skip would let a token that
 // never expires through. See kdex-tech/fngogen#18.
 func TestGenerate_BearerRequiresExp(t *testing.T) {
-	generateFixture(t, "t24", "../../test-fixtures/openapi-spec-bearer.json")
+	generateFixture(t, "openapi-spec-bearer.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1171,7 +1047,7 @@ func TestBearerExp(t *testing.T) {
 // never a skip that could fall through to an anonymous alternative. Each
 // token is otherwise valid and satisfies the operation.
 func TestGenerate_BearerRefusesEmptySub(t *testing.T) {
-	generateFixture(t, "t41", "../../test-fixtures/openapi-spec-bearer.json")
+	generateFixture(t, "openapi-spec-bearer.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1228,7 +1104,7 @@ func TestBearerSub(t *testing.T) {
 // every claim on each call, with or without DEBUG. The probe calls one over
 // HTTP with a valid FAT carrying PII and checks that nothing of it is written.
 func TestGenerate_StubLogsNoClaims(t *testing.T) {
-	generateFixture(t, "t42", "../../test-fixtures/openapi-spec-bearer.json")
+	generateFixture(t, "openapi-spec-bearer.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1269,7 +1145,7 @@ func TestStubClaims(t *testing.T) {
 // show the spec's own requirements, but never a value taken from the token or
 // the request. Every such value in the probe carries one marker.
 func TestGenerate_DebugLogsNoClaimValues(t *testing.T) {
-	generateFixture(t, "t43", "../../test-fixtures/openapi-spec-bearer-placeholders.json")
+	generateFixture(t, "openapi-spec-bearer-placeholders.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1332,7 +1208,7 @@ func TestDebugRedaction(t *testing.T) {
 // triggers a refresh, rate limited so that tokens with made-up kids cannot
 // drive fetches of the JWKS.
 func TestGenerate_BearerRefreshesJWKSOnUnknownKID(t *testing.T) {
-	generateFixture(t, "t44", "../../test-fixtures/openapi-spec-bearer.json")
+	generateFixture(t, "openapi-spec-bearer.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1442,7 +1318,7 @@ func TestJWKSRotation(t *testing.T) {
 // none of the operation's alternatives is a 403; a missing, invalid or expired
 // token stays a 401. The probe drives the generated main() over HTTP.
 func TestGenerate_BearerForbiddenIs403(t *testing.T) {
-	generateFixture(t, "t45", "../../test-fixtures/openapi-spec-bearer.json")
+	generateFixture(t, "openapi-spec-bearer.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1506,7 +1382,7 @@ func TestForbidden(t *testing.T) {
 // secured calls while it can't verify tokens, and serve them once a background
 // retry loads the keys.
 func TestGenerate_BearerStartsWithoutJWKS(t *testing.T) {
-	generateFixture(t, "t46", "../../test-fixtures/openapi-spec-bearer.json")
+	generateFixture(t, "openapi-spec-bearer.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1576,7 +1452,7 @@ func TestJWKSUnavailable(t *testing.T) {
 // drift between the host and the function's node doesn't refuse a fresh FAT,
 // and iat is validated: not in the future beyond that leeway.
 func TestGenerate_BearerClockSkew(t *testing.T) {
-	generateFixture(t, "t47", "../../test-fixtures/openapi-spec-bearer.json")
+	generateFixture(t, "openapi-spec-bearer.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1640,7 +1516,7 @@ func TestClockSkew(t *testing.T) {
 // nothing. And a refused token's 401 says only that: the verification detail
 // goes to the log, not to the client. The probe drives the generated main().
 func TestGenerate_BearerHardening(t *testing.T) {
-	generateFixture(t, "t48", "../../test-fixtures/openapi-spec-bearer.json")
+	generateFixture(t, "openapi-spec-bearer.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1758,7 +1634,7 @@ func TestHardening(t *testing.T) {
 // over HTTP, so the wiring in main.go is under test, not just the handler. A
 // denial is ogen's 401; an admitted request reaches the stub and fails 500.
 func TestGenerate_BearerBindsRequirementPlaceholders(t *testing.T) {
-	generateFixture(t, "t25", "../../test-fixtures/openapi-spec-bearer-placeholders.json")
+	generateFixture(t, "openapi-spec-bearer-placeholders.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1834,7 +1710,7 @@ func TestBearerPlaceholders(t *testing.T) {
 // probe runs the generated main() and drives it over HTTP; admitted is the
 // stub's 500, refused is ogen's 401.
 func TestGenerate_BearerAlternativesStaySeparate(t *testing.T) {
-	generateFixture(t, "t26", "../../test-fixtures/openapi-spec-bearer-alternatives.json")
+	generateFixture(t, "openapi-spec-bearer-alternatives.json")
 
 	writeJWTProbeHelpers(t)
 	probe := `package main
@@ -1903,7 +1779,7 @@ func TestBearerAlternatives(t *testing.T) {
 // That probe calls HandleBearer with the context bindRequestPlaceholders would
 // give it.
 func TestGenerate_OptionalAuth(t *testing.T) {
-	generateFixture(t, "t27", "../../test-fixtures/openapi-spec-optional-auth.json")
+	generateFixture(t, "openapi-spec-optional-auth.json")
 	writeJWTProbeHelpers(t)
 	require.NoError(t, os.WriteFile("cmd/optional_auth_server_test.go", []byte(optionalAuthServer), 0644))
 
@@ -2243,7 +2119,7 @@ func TestSkipKeepsClaims(t *testing.T) {
 // declares none, so any valid FAT is enough), but `scope`/`scopes` claims and
 // the apiKey credential locations are never read.
 func TestGenerate_NonBearerSchemesAcceptOnlyTheFAT(t *testing.T) {
-	for i, tc := range []struct {
+	for _, tc := range []struct {
 		name, fixture, method string
 		need                  []string
 		apiKey                bool
@@ -2255,7 +2131,7 @@ func TestGenerate_NonBearerSchemesAcceptOnlyTheFAT(t *testing.T) {
 		{"apiKey query", "apikey-query", "PUT", []string{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			generateFixture(t, fmt.Sprintf("t%d", 30+i), "../../test-fixtures/openapi-spec-"+tc.fixture+".json")
+			generateFixture(t, "openapi-spec-"+tc.fixture+".json")
 
 			src, err := os.ReadFile("cmd/main.go")
 			require.NoError(t, err)
