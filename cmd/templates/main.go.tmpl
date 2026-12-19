@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"github.com/MicahParks/keyfunc/v2"
 	"github.com/golang-jwt/jwt/v5"
 	entitlements "github.com/kdex-tech/entitlements/go"
@@ -114,11 +115,18 @@ func serverOptions() []api.ServerOption {
 }
 
 // SecurityErrorHandler answers 403 when a valid token satisfied none of the
-// operation's security alternatives -- authenticated, not permitted -- and
-// leaves every other error to ogen's default handler, which answers 401 for a
-// missing or invalid token. The host's denial contract tells the two apart,
-// and clients answer a 401 by re-authenticating. See kdex-tech/fngogen#21.
+// operation's security alternatives -- authenticated, not permitted -- and 503
+// with Retry-After while the host's JWKS hasn't loaded, so no token can be
+// verified. It leaves every other error to ogen's default handler, which
+// answers 401 for a missing or invalid token. The host's denial contract
+// tells 401 from 403, and clients answer a 401 by re-authenticating. See
+// kdex-tech/fngogen#21 and #28.
 func SecurityErrorHandler(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, errVerifierUnavailable) {
+		w.Header().Set("Retry-After", verifierRetryAfter)
+		writeErrorMessage(w, http.StatusServiceUnavailable, "token verifier unavailable")
+		return
+	}
 	if errors.Is(err, ogenerrors.ErrSecurityRequirementIsNotSatisfied) {
 		if o, ok := r.Context().Value(authOutcomeContextKey{}).(*authOutcome); ok && o.forbidden {
 			writeErrorMessage(w, http.StatusForbidden, "forbidden")
@@ -150,7 +158,8 @@ type security struct {
 	checker entitlements.EntitlementsChecker
 	debug bool
 	issuer string
-	jwks *keyfunc.JWKS
+	// jwks is nil until the host's JWKS has loaded. See NewSecurity.
+	jwks atomic.Pointer[keyfunc.JWKS]
 }
 
 func NewSecurity() *security {
@@ -173,71 +182,88 @@ func NewSecurity() *security {
 	if jwksURL == "" {
 		log.Fatal("JWKS_URL environment variable is required for security")
 	}
-	// Knative Revisions are immutable: a single log.Fatalf during a
-	// transient host startup race (e.g. host-manager still initializing
-	// when this Revision rolls) permanently poisons the Revision and
-	// requires a manual DEPLOY_NONCE bump on the KDexFunction to recover.
-	// Retry with exponential backoff to absorb the common bad-window —
-	// host-manager init typically completes in ~10s, well under the
-	// ~63s the schedule below covers.
-	jwks, err := fetchJWKSWithBackoff(jwksURL)
-	if err != nil {
-		log.Fatalf("failed to fetch JWKS from %s after retries: %v", jwksURL, err)
-	}
 
 	anonymousEntitlements := strings.Fields(os.Getenv("ANONYMOUS_ENTITLEMENTS"))
 
-	return &security{
+	s := &security{
 		audience: audience,
 		checker: *entitlements.NewEntitlementsChecker(anonymousEntitlements, "bearer", false),
 		debug: debug == "true",
 		issuer: issuer,
-		jwks: jwks,
 	}
+
+	// Knative Revisions are immutable: a log.Fatal while the host is
+	// unreachable (still initializing when this Revision rolls, or down for
+	// longer than any startup retry) permanently poisons the Revision until
+	// a manual DEPLOY_NONCE bump. So the function starts regardless: until
+	// the JWKS loads, a call presenting a token is answered 503 with
+	// Retry-After (errVerifierUnavailable, see SecurityErrorHandler), and
+	// the keys are fetched again in the background with backoff. See
+	// kdex-tech/fngogen#28.
+	jwks, err := getJWKS(jwksURL)
+	if err != nil {
+		log.Printf("JWKS from %s unavailable: %v - answering 503 to authenticated calls until it loads", jwksURL, err)
+		go s.loadJWKS(jwksURL)
+		return s
+	}
+	s.jwks.Store(jwks)
+	return s
 }
 
 // jwksRefreshRateLimit is the least time between two JWKS fetches triggered by
 // unknown kids.
 const jwksRefreshRateLimit = time.Minute
 
-// fetchJWKSWithBackoff calls keyfunc.Get with exponential backoff (1s, 2s,
-// 4s, 8s, 16s, 32s — ~63s cumulative). It returns the first successful
-// JWKS or the last error after maxAttempts. This is the startup-only
-// retry; once jwks is built, keyfunc handles periodic refresh internally
-// per RefreshInterval below.
-func fetchJWKSWithBackoff(jwksURL string) (*keyfunc.JWKS, error) {
-	const maxAttempts = 6
+// jwksRetryMax caps the backoff between two attempts to load the JWKS.
+const jwksRetryMax = 30 * time.Second
+
+// verifierRetryAfter is the Retry-After, in seconds, of a 503 answered while
+// the JWKS hasn't loaded.
+const verifierRetryAfter = "5"
+
+// errVerifierUnavailable is parseJWT's error until the JWKS has loaded.
+var errVerifierUnavailable = errors.New("token verifier unavailable: the JWKS has not loaded")
+
+// loadJWKS retries getJWKS with exponential backoff (1s, 2s, 4s, ... capped at
+// jwksRetryMax) until it succeeds, then publishes the JWKS. Once it is built,
+// keyfunc refreshes it in the background (see getJWKS).
+func (s *security) loadJWKS(jwksURL string) {
 	backoff := time.Second
-	var lastErr error
-	attempt := 1
-	for {
-		jwks, err := keyfunc.Get(jwksURL, keyfunc.Options{
-			RefreshInterval: 15 * time.Minute,
-			// A token whose kid the last fetch didn't carry triggers a
-			// refresh, so a host key rotation is picked up at once rather
-			// than at the next RefreshInterval tick. Rate limited: tokens
-			// with made-up kids queue at most one fetch per
-			// jwksRefreshRateLimit. See kdex-tech/fngogen#27.
-			RefreshUnknownKID: true,
-			RefreshRateLimit:  jwksRefreshRateLimit,
-			RefreshErrorHandler: func(err error) {
-				log.Printf("JWKS refresh from %s failed: %v", jwksURL, err)
-			},
-		})
-		if err == nil {
-			return jwks, nil
-		}
-		lastErr = err
-		if attempt == maxAttempts {
-			return nil, lastErr
-		}
-		log.Printf("JWKS fetch attempt %d of %d from %s failed: %v - retrying in %s", attempt, maxAttempts, jwksURL, err, backoff)
+	for attempt := 2; ; attempt++ {
 		time.Sleep(backoff)
-		backoff *= 2
-		attempt++
+		jwks, err := getJWKS(jwksURL)
+		if err == nil {
+			s.jwks.Store(jwks)
+			log.Printf("JWKS from %s loaded after %d attempts", jwksURL, attempt)
+			return
+		}
+		if backoff *= 2; backoff > jwksRetryMax {
+			backoff = jwksRetryMax
+		}
+		log.Printf("JWKS fetch attempt %d from %s failed: %v - retrying in %s", attempt, jwksURL, err, backoff)
 	}
 }
 
+// getJWKS fetches the JWKS once, and keeps it refreshed in the background.
+func getJWKS(jwksURL string) (*keyfunc.JWKS, error) {
+	return keyfunc.Get(jwksURL, keyfunc.Options{
+		RefreshInterval: 15 * time.Minute,
+		// Bound each fetch, so a host that accepts the connection and never
+		// answers holds neither startup nor a retry for keyfunc's default
+		// minute.
+		RefreshTimeout: 10 * time.Second,
+		// A token whose kid the last fetch didn't carry triggers a refresh,
+		// so a host key rotation is picked up at once rather than at the
+		// next RefreshInterval tick. Rate limited: tokens with made-up kids
+		// queue at most one fetch per jwksRefreshRateLimit. See
+		// kdex-tech/fngogen#27.
+		RefreshUnknownKID: true,
+		RefreshRateLimit:  jwksRefreshRateLimit,
+		RefreshErrorHandler: func(err error) {
+			log.Printf("JWKS refresh from %s failed: %v", jwksURL, err)
+		},
+	})
+}
 
 type ContextKey string
 
@@ -411,7 +437,11 @@ func pathParamNames(pattern string) []string {
 // absent, so without this a token carrying either shape would never expire.
 // See kdex-tech/fngogen#13.
 func (s *security) parseJWT(tokenString string) (*jwt.Token, error) {
-	return jwt.Parse(tokenString, s.jwks.Keyfunc,
+	jwks := s.jwks.Load()
+	if jwks == nil {
+		return nil, errVerifierUnavailable
+	}
+	return jwt.Parse(tokenString, jwks.Keyfunc,
 		jwt.WithAudience(s.audience),
 		jwt.WithIssuer(s.issuer),
 		jwt.WithExpirationRequired(),

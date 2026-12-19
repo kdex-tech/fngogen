@@ -1262,6 +1262,77 @@ func TestForbidden(t *testing.T) {
 	runProbe(t, "forbidden", probe)
 }
 
+// TestGenerate_BearerStartsWithoutJWKS is kdex-tech/fngogen#28: when the host's
+// JWKS is unreachable at startup, the function must start anyway -- a fatal
+// exit poisons an immutable Knative Revision -- answer 503 with Retry-After to
+// secured calls while it can't verify tokens, and serve them once a background
+// retry loads the keys.
+func TestGenerate_BearerStartsWithoutJWKS(t *testing.T) {
+	generateFixture(t, "t46", "../../test-fixtures/openapi-spec-bearer.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestJWKSUnavailable(t *testing.T) {
+	priv := startTestJWKS(t)
+	jwksURL := os.Getenv("JWKS_URL")
+	var up atomic.Bool
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !up.Load() {
+			http.Error(w, "host starting", http.StatusServiceUnavailable)
+			return
+		}
+		http.Redirect(w, r, jwksURL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(gate.Close)
+	t.Setenv("JWKS_URL", gate.URL)
+
+	base := startFunction(t)
+	token := mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(time.Hour).Unix()})
+	call := func() *http.Response {
+		req, err := http.NewRequest("PUT", base+"/v1/users/u1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	resp := call()
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
+		t.Fatalf("JWKS unavailable: status %d, Retry-After %q; want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+	}
+
+	up.Store(true)
+	for deadline := time.Now().Add(15 * time.Second); ; {
+		if resp := call(); resp.StatusCode == http.StatusInternalServerError {
+			return // the stub: security admitted the call
+		} else if time.Now().After(deadline) {
+			t.Fatalf("JWKS available again: status %d, want the stub's 500", resp.StatusCode)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+`
+	runProbe(t, "jwks_unavailable", probe)
+}
+
 // TestGenerate_BearerBindsRequirementPlaceholders is kdex-tech/fngogen#15: the
 // generated security must bind each {placeholder} in an operation's
 // requirements from the request -- the op's x-entitlement-binding chain, else
