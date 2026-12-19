@@ -16,6 +16,7 @@ import (
 	"{{.APIImport}}"
 
 	{{if .Security}}
+	"sort"
 	"strings"
 	"sync"
 	"github.com/MicahParks/keyfunc/v2"
@@ -400,7 +401,7 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 	}
 
 	if s.debug {
-		fmt.Println("[DEBUG] claims", claims)
+		fmt.Println("[DEBUG] claims", debugClaims(claims))
 	}
 
 	// An empty or blank subject is never a valid principal (RFC 7519
@@ -446,7 +447,7 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 		bound, err := s.checker.BindRequirements(s.checker.ParseRequirements(req), binding)
 		if err != nil {
 			if s.debug {
-				fmt.Println("[DEBUG] requirements", req, "not bound to", binding, ":", err)
+				fmt.Println("[DEBUG] requirements", alt, "not bound to keys", bindingKeys(binding), ":", bindFailure(err))
 			}
 			continue
 		}
@@ -458,9 +459,58 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 	}
 
 	if s.debug {
-		fmt.Println("[DEBUG] entitlements", held, "satisfy none of", alts, "bound to", binding)
+		fmt.Println("[DEBUG]", len(held), "held entitlements satisfy none of", alts, "bound to keys", bindingKeys(binding))
 	}
 	return nil, false, nil
+}
+
+// debugClaims renders a token's claims for DEBUG output: every claim's name,
+// with a value only for the registered claims that identify the token rather
+// than the person (iss, aud, exp, nbf, iat). Claim values carry PII -- sub,
+// email, entitlements naming an instance -- and function logs are shipped to
+// the cluster's log pipeline. See kdex-tech/fngogen#26.
+func debugClaims(claims jwt.MapClaims) string {
+	names := make([]string, 0, len(claims))
+	for name := range claims {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for i, name := range names {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(name)
+		switch name {
+		case "iss", "aud", "exp", "nbf", "iat":
+			fmt.Fprintf(&b, "=%v", claims[name])
+		}
+	}
+	return b.String()
+}
+
+// bindingKeys returns the placeholder keys a request bound, sorted, without
+// the values, which come from the request. See debugClaims.
+func bindingKeys(b entitlements.Binding) []string {
+	keys := make([]string, 0, len(b))
+	for k := range b {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// bindFailure names why BindRequirements refused, without its error text,
+// which quotes the bound value. See debugClaims.
+func bindFailure(err error) string {
+	switch {
+	case errors.Is(err, entitlements.ErrUnboundPlaceholder):
+		return "unbound placeholder"
+	case errors.Is(err, entitlements.ErrInvalidBoundValue):
+		return "invalid bound value"
+	default:
+		return "binding refused"
+	}
 }
 
 // entitlementsClaim reads the token's `entitlements` claim as the host gate's

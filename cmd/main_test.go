@@ -1023,6 +1023,69 @@ func TestStubClaims(t *testing.T) {
 	runProbe(t, "stub_claims", probe)
 }
 
+// TestGenerate_DebugLogsNoClaimValues is kdex-tech/fngogen#26: with
+// DEBUG=true the generated security printed every claim of the FAT and the
+// bound request values. Debug output may name claims and binding keys, and
+// show the spec's own requirements, but never a value taken from the token or
+// the request. Every such value in the probe carries one marker.
+func TestGenerate_DebugLogsNoClaimValues(t *testing.T) {
+	generateFixture(t, "t43", "../../test-fixtures/openapi-spec-bearer-placeholders.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestDebugRedaction(t *testing.T) {
+	t.Setenv("DEBUG", "true")
+	priv := startTestJWKS(t)
+	mint := func(ents ...string) string {
+		return mintTestJWT(t, priv, jwt.MapClaims{
+			"sub": "sub-pii-9c1e", "email": "pii-9c1e@example.test",
+			"entitlements": ents, "exp": time.Now().Add(time.Hour).Unix(),
+		})
+	}
+	var base string
+	out := captureOutput(t, func() {
+		base = startFunction(t)
+		for _, tc := range []struct {
+			name, method, path, header string
+			ents                       []string
+			admitted                   bool
+		}{
+			{"admitted", "PUT", "/v1/roles/pii-9c1e", "", []string{"roles:pii-9c1e:update"}, true},
+			{"satisfies none", "PUT", "/v1/roles/pii-9c1e", "", []string{"roles:pii-other:update"}, false},
+			{"invalid bound value", "POST", "/v1/stores", "pii-9c1e:x", []string{"stores:*:write"}, false},
+		} {
+			req, err := http.NewRequest(tc.method, base+tc.path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+mint(tc.ents...))
+			if tc.header != "" {
+				req.Header.Set("X-Store-Id", tc.header)
+			}
+			assertAdmitted(t, req, tc.admitted, "%s", tc.name)
+		}
+	})
+	if !strings.Contains(out, "[DEBUG]") || !strings.Contains(out, "email") {
+		t.Fatalf("debug output should name the claims: %q", out)
+	}
+	if strings.Contains(out, "pii-") {
+		t.Errorf("debug output carries a token or request value: %q", out)
+	}
+}
+`
+	runProbe(t, "debug_redaction", probe)
+}
+
 // TestGenerate_BearerBindsRequirementPlaceholders is kdex-tech/fngogen#15: the
 // generated security must bind each {placeholder} in an operation's
 // requirements from the request -- the op's x-entitlement-binding chain, else
