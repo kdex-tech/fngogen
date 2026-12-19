@@ -29,9 +29,18 @@ WORKDIR /
 COPY go.mod go.mod
 COPY go.sum go.sum
 # cache deps before building and copying source so that we don't need to re-download as much
-# and so that source changes don't invalidate our downloaded layer
+# and so that source changes don't invalidate our downloaded layer.
+# Install the ogen fngogen pins -- the tool in go.mod, which fngogen
+# --ogen-version reports (TestOgenVersion_MatchesGoMod) -- as
+# /usr/local/bin/ogen-<version>. entry-point.sh's generate.go runs that binary,
+# so codegen Jobs generate with it offline, never the newest release; `go run
+# ogen@<version>` would look the module up over the network even when it is
+# cached. See kdex-tech/fngogen#16.
 RUN go mod download; \
-    go install github.com/ogen-go/ogen/cmd/ogen@latest
+    OGEN_VERSION=$(go list -m -f '{{.Version}}' github.com/ogen-go/ogen); \
+    GOBIN=/tmp/ogen-bin go install github.com/ogen-go/ogen/cmd/ogen@${OGEN_VERSION}; \
+    mv /tmp/ogen-bin/ogen /usr/local/bin/ogen-${OGEN_VERSION}; \
+    rmdir /tmp/ogen-bin
 
 # Copy the go source
 COPY cmd/ cmd/

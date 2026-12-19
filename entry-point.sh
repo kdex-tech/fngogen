@@ -55,13 +55,30 @@ echo "${FUNCTION_API_SPEC}" > openapi-spec.json
 # accepts only the host-minted FAT (kdex-tech/fngogen#18).
 fngogen --prepare --spec openapi-spec.json
 
+# The ogen that generates api/ must be the ogen runtime the function builds
+# against, never @latest: the version the module already requires (or replaces
+# it with), else the one fngogen pins. generate.go records it for a developer's
+# `go generate`. Here the image's ogen-<version> binary runs it offline when
+# the version is the pinned one; `go run ogen@<version>`, the fallback for any
+# other version, looks the module up over the network even when it is cached.
+# See kdex-tech/fngogen#16.
+OGEN_MODULE=github.com/ogen-go/ogen
+ogen_version="$(go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' "${OGEN_MODULE}" 2>/dev/null || true)"
+[ -n "${ogen_version}" ] || ogen_version="$(fngogen --ogen-version)"
+
 cat <<EOF > generate.go
 package project
 
-//go:generate go run github.com/ogen-go/ogen/cmd/ogen@latest --target api --clean openapi-spec.json
+//go:generate go run ${OGEN_MODULE}/cmd/ogen@${ogen_version} --target api --clean openapi-spec.json
 EOF
 
-go generate ./...
+if command -v "ogen-${ogen_version}" >/dev/null 2>&1; then
+  echo "entry-point: generating with ogen-${ogen_version}"
+  "ogen-${ogen_version}" --target api --clean openapi-spec.json
+else
+  echo "entry-point: generating with go run ${OGEN_MODULE}/cmd/ogen@${ogen_version}"
+  go run "${OGEN_MODULE}/cmd/ogen@${ogen_version}" --target api --clean openapi-spec.json
+fi
 
 fngogen --spec openapi-spec.json ${API_IMPORT_PATH:+-api-import "$API_IMPORT_PATH"}
 

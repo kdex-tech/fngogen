@@ -114,8 +114,13 @@ func run(args []string) error {
 	specPtr := flags.String("spec", "api/openapi.json", "the path to the openapi spec")
 	preparePtr := flags.Bool("prepare", false, "rewrite the spec for ogen before generation, then exit (see prepareSpec)")
 	apiImportPtr := flags.String("api-import", defaultAPIImport, "import path of the ogen-generated api package, for a head inside an existing module")
+	ogenVersionPtr := flags.Bool("ogen-version", false, "print the ogen version fngogen generates with, then exit")
 
 	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	if *ogenVersionPtr {
+		_, err := fmt.Println(ogenVersion)
 		return err
 	}
 	if err := validateAPIImport(*apiImportPtr); err != nil {
