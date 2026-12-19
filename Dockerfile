@@ -30,17 +30,34 @@ COPY go.mod go.mod
 COPY go.sum go.sum
 # cache deps before building and copying source so that we don't need to re-download as much
 # and so that source changes don't invalidate our downloaded layer.
-# Install the ogen fngogen pins -- the tool in go.mod, which fngogen
+# Build the ogen fngogen pins -- the tool in go.mod, which fngogen
 # --ogen-version reports (TestOgenVersion_MatchesGoMod) -- as
-# /usr/local/bin/ogen-<version>. entry-point.sh's generate.go runs that binary,
-# so codegen Jobs generate with it offline, never the newest release; `go run
-# ogen@<version>` would look the module up over the network even when it is
-# cached. See kdex-tech/fngogen#16.
-RUN go mod download; \
-    OGEN_VERSION=$(go list -m -f '{{.Version}}' github.com/ogen-go/ogen); \
-    GOBIN=/tmp/ogen-bin go install github.com/ogen-go/ogen/cmd/ogen@${OGEN_VERSION}; \
-    mv /tmp/ogen-bin/ogen /usr/local/bin/ogen-${OGEN_VERSION}; \
-    rmdir /tmp/ogen-bin
+# /usr/local/bin/ogen-<version>, from this module, so go.sum's hashes gate
+# ogen and every dependency it builds with (`go install pkg@version` would
+# ignore go.sum and resolve ogen's own go.mod). entry-point.sh's generate.go
+# runs that binary, so codegen Jobs generate with it offline, never the newest
+# release; `go run ogen@<version>` would look the module up over the network
+# even when it is cached. set -eux, the empty-version check and the final
+# test -x fail the image build rather than ship an image without the binary,
+# which would silently fall back to that network lookup. See
+# kdex-tech/fngogen#16.
+#
+# The same RUN makes the caches world-writable, so the chmod writes no second
+# copy of them into another layer. These steps run as root and populate
+# /tmp/go/pkg/mod (the module download cache) and /tmp/.cache/go-build (the
+# build cache) with root-owned subtrees. At runtime the codegen Job runs this
+# image as UID 65532, which can READ the cached entries but cannot ADD new
+# ones -- every additional dependency that ogen / `go generate` needs
+# (goleak, yaml.v3, etc.) fails with "permission denied" on the parent
+# directory. Safe: the image is read-only-by-convention and the cache content
+# isn't security-sensitive. See kdex-tech/fngogen#1.
+RUN set -eux; \
+    go mod download; \
+    OGEN_VERSION="$(go list -m -f '{{.Version}}' github.com/ogen-go/ogen)"; \
+    test -n "${OGEN_VERSION}"; \
+    go build -mod=readonly -o "/usr/local/bin/ogen-${OGEN_VERSION}" github.com/ogen-go/ogen/cmd/ogen; \
+    chmod -R 0777 /tmp/.cache /tmp/go; \
+    test -x "/usr/local/bin/ogen-${OGEN_VERSION}"
 
 # Copy the go source
 COPY cmd/ cmd/
@@ -50,23 +67,13 @@ COPY cmd/ cmd/
 # was called. For example, if we call make docker-build in a local env which has the Apple Silicon M1 SO
 # the docker BUILDPLATFORM arg will be linux/arm64 when for Apple x86 it will be linux/amd64. Therefore,
 # by leaving it empty we can ensure that the container and binary shipped on it will have the same platform.
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -ldflags="-s -w" -a -o fngogen ./cmd/; \
-    mv fngogen /usr/local/bin/fngogen; \
+# Its build cache is thrown away, so the shared caches above stay as they are.
+RUN set -eux; \
+    GOCACHE=/var/cache/fngogen-build CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -mod=readonly -ldflags="-s -w" -a -o /usr/local/bin/fngogen ./cmd/; \
+    rm -rf /var/cache/fngogen-build; \
     chmod 777 /usr/local/bin/fngogen
 
 COPY entry-point.sh /usr/local/bin/entry-point.sh
 RUN chmod 777 /usr/local/bin/entry-point.sh
-
-# The `go mod download` + `go install ogen` build steps above run as
-# root and populate /tmp/go/pkg/mod (the module download cache) and
-# /tmp/.cache/go-build (the build cache) with root-owned subtrees.
-# At runtime the codegen Job runs this image as UID 65532, which can
-# READ the cached entries but cannot ADD new ones — every additional
-# dependency that ogen / `go generate` needs (goleak, yaml.v3, etc.)
-# fails with "permission denied" on the parent directory.
-# Make the entire cache tree world-writable so any UID can extend it.
-# Safe: the image is read-only-by-convention and the cache content
-# isn't security-sensitive. See kdex-tech/fngogen#1.
-RUN chmod -R 0777 /tmp/.cache /tmp/go
 
 ENTRYPOINT ["/usr/local/bin/entry-point.sh"]
