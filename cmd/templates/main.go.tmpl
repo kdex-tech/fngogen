@@ -18,6 +18,7 @@ import (
 	{{if .Security}}
 	"encoding/json"
 	"io"
+	"maps"
 	"math/rand"
 	"net/url"
 	"sort"
@@ -625,7 +626,9 @@ const (
 	// through {} with this set and UserContextKey unset. Unset when no token
 	// was presented, and on operations that verify none ({}-only or
 	// security: []). Never authorize on it, and never log its values: they
-	// carry PII. See kdex-tech/fngogen#25.
+	// carry PII. It is its own copy of the claims map, apart from
+	// UserContextKey's; the values inside (the entitlements array) are
+	// shared, so treat both as read-only. See kdex-tech/fngogen#25.
 	VerifiedTokenContextKey ContextKey = "verified-token"
 )
 
@@ -881,7 +884,9 @@ func (s *security) HandleBearer(ctx context.Context, operationName api.Operation
 	}
 	o, found := ctx.Value(authOutcomeContextKey{}).(*authOutcome)
 	if found {
-		o.verified = claims
+		// A copy: a handler that changes UserContextKey's claims must not
+		// change what VerifiedTokenContextKey reports.
+		o.verified = maps.Clone(claims)
 	}
 	if !ok {
 		if found {

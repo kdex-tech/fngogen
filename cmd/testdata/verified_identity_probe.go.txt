@@ -1,15 +1,20 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+
+	"function/api"
 )
 
 // TestVerifiedIdentity: on PUT /v1/users/{id}, [{}, {bearer: [a]}], the
@@ -35,10 +40,51 @@ func TestVerifiedIdentity(t *testing.T) {
 		{"token with no entitlements claim", mintTestJWT(t, priv, jwt.MapClaims{"exp": exp}), http.StatusInternalServerError, "claims=false verified=true sub=alice"},
 		{"token holding a", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"a"}, "exp": exp}), http.StatusInternalServerError, "claims=true verified=true sub=alice"},
 		{"bad signature", mintTestJWT(t, other, jwt.MapClaims{"entitlements": []string{"a"}, "exp": exp}), http.StatusUnauthorized, ""},
+		// Beyond CLOCK_SKEW_SECONDS' default 30s leeway.
+		{"expired token", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"a"}, "exp": time.Now().Add(-time.Hour).Unix()}), http.StatusUnauthorized, ""},
+		{"empty sub", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"a"}, "exp": exp, "sub": ""}), http.StatusUnauthorized, ""},
+		{"blank sub", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"a"}, "exp": exp, "sub": "   "}), http.StatusUnauthorized, ""},
 	} {
 		status, body := call(t, "PUT", base+"/v1/users/u1", tc.token)
 		if status != tc.status || !strings.Contains(body, tc.body) {
 			t.Errorf("%s: status %d body %s, want %d with %q", tc.name, status, body, tc.status, tc.body)
 		}
+		if tc.status == http.StatusUnauthorized && strings.Contains(body, "verified=") {
+			t.Errorf("%s: a refused token reached the handler: %s", tc.name, body)
+		}
 	}
+
+	// The two keys hold separate maps: a handler that changes the entitled
+	// claims does not change the verified ones.
+	mutating := startServer(t, claimsMutator{&defaultHandler{}})
+	token := mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"a"}, "exp": exp})
+	if status, body := call(t, "PUT", mutating+"/v1/users/u1", token); !strings.Contains(body, "user=mallory verified=alice") {
+		t.Errorf("mutated UserContextKey claims: status %d body %s, want VerifiedTokenContextKey's sub still alice", status, body)
+	}
+}
+
+// claimsMutator overwrites sub in UserContextKey's claims, then reports both
+// keys' sub.
+type claimsMutator struct{ *defaultHandler }
+
+func (claimsMutator) GenV1UsersIDPut(ctx context.Context, _ api.OptUser, _ api.GenV1UsersIDPutParams) (*api.User, error) {
+	user, _ := ctx.Value(UserContextKey).(jwt.MapClaims)
+	if user != nil {
+		user["sub"] = "mallory"
+	}
+	verified, _ := ctx.Value(VerifiedTokenContextKey).(jwt.MapClaims)
+	return nil, fmt.Errorf("user=%v verified=%v", user["sub"], verified["sub"])
+}
+
+// startServer serves h behind the generated security, as
+// startClaimsReporter does.
+func startServer(t *testing.T, h api.Handler) string {
+	t.Helper()
+	srv, err := api.NewServer(h, NewSecurity(), serverOptions()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(bindRequestPlaceholders(srv))
+	t.Cleanup(ts.Close)
+	return ts.URL
 }

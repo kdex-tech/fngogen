@@ -86,7 +86,7 @@ A function's spec also tells the proxy which credentials to admit. Each scheme n
 ### Claims and logs (#25, #26, #30)
 
 - Read the verified token's claims with `ctx.Value(UserContextKey).(jwt.MapClaims)`. They are set only when a non-empty alternative admitted the call: the caller is entitled.
-- `ctx.Value(VerifiedTokenContextKey).(jwt.MapClaims)` holds the claims of any token that verified, whether or not it satisfied an alternative: the caller is signed in. On `[{}, {bearer: [a]}]`, a valid token lacking `a` is admitted through `{}` with `VerifiedTokenContextKey` set and `UserContextKey` unset. With no token, or on an operation that verifies none (`{}` only, `security: []`), it is unset. Never authorize on it.
+- `ctx.Value(VerifiedTokenContextKey).(jwt.MapClaims)` holds the claims of any token that verified, whether or not it satisfied an alternative: the caller is signed in. On `[{}, {bearer: [a]}]`, a valid token lacking `a` is admitted through `{}` with `VerifiedTokenContextKey` set and `UserContextKey` unset. With no token, or on an operation that verifies none (`{}` only, `security: []`), it is unset. Never authorize on it. It is a separate map from `UserContextKey`'s, so changing one does not change the other; the values inside are shared, so treat both as read-only.
 - Read the raw token, to exchange it, with `RequestTokenFromContext(ctx)`.
 - The generated stubs no longer print the caller's claims. With `DEBUG=true`, the generated security logs claim names and binding keys, never their values. Don't log claim values in your handlers either: they carry PII.
 
