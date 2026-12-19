@@ -7,6 +7,22 @@ What a function author needs to know about the code fngogen generates. The desig
 - `main.go` and `default.go` are regenerated on every run. Don't edit them.
 - `custom.go`, `custom_server.go` and `custom_raw.go` are yours. fngogen writes them once and never overwrites them.
 
+## Breaking changes in 0.8.0
+
+Each change, and what to do about it. The sections below give the details.
+
+| Change | Migration |
+|---|---|
+| An operation whose every alternative holds an apiKey scheme fails generation and admission. | Add a `{bearer: [...]}` alternative with the entitlements the operation needs, beside the apiKey ones. |
+| An alternative that mixes an apiKey scheme with `bearer` or `oauth2` is refused. | Split it into separate alternatives: `[{bearer: [x]}, {apiKeyHeader: [x]}]`. |
+| `oidc` and `openIdConnect` are refused. | Use `bearer` or `oauth2`. |
+| Any other unknown scheme name (`Bearer`, `basic`, `jwt`, a typo) is refused. | Use one of the five allowed names: `bearer`, `oauth2`, `apiKeyCookie`, `apiKeyHeader`, `apiKeyQuery`. |
+| A valid token that satisfies none of the operation's alternatives gets 403, not 401. | In clients and handlers that matched 401 for "signed in but not allowed", match 403 too, and don't re-authenticate on it. |
+| `{bearer: []}` needs a token holding at least one entitlement; a token holding none gets 403, and `ANONYMOUS_ENTITLEMENTS` is no longer read. | Give the caller an entitlement, or declare `{}` beside it if the operation is meant to be anonymous. |
+| A hand-written `api.WithErrorHandler` fails generation of a secured function. | Remove it, and set `NonSecurityErrorHandler` instead (see "Your own error handler"). |
+| `CLOCK_SKEW_SECONDS` and `SHUTDOWN_GRACE_SECONDS` are capped at 300; a larger value is logged and the default used. | Set each to 300 or less. |
+| The fngogen image runs as `65532:65532`, and its binaries are no longer world-writable. | The codegen Job already runs as 65532. Run the image elsewhere with a `WORKDIR` that UID can write. |
+
 ## 0.8.0: security behaviour changes
 
 These apply to every function whose spec declares security, at its next regeneration.

@@ -52,3 +52,34 @@ func TestDockerfile_PinsOgen(t *testing.T) {
 	assert.Contains(t, install, `go build -mod=readonly -o "/usr/local/bin/ogen-${OGEN_VERSION}" github.com/ogen-go/ogen/cmd/ogen`)
 	assert.Regexp(t, `test -x "/usr/local/bin/ogen-\$\{OGEN_VERSION\}"\s*$`, install, "the ogen RUN must end by checking the binary")
 }
+
+// TestDockerfile_RunsUnprivileged: the binaries are 0755 (root-owned, not
+// world-writable: a writable entry point lets any process in the container
+// rewrite what the next generation runs), only the caches stay writable, and
+// the image runs as 65532:65532, the UID and GID the codegen Job's
+// PSS-restricted pod already sets, after the last RUN.
+func TestDockerfile_RunsUnprivileged(t *testing.T) {
+	raw, err := os.ReadFile("../Dockerfile")
+	require.NoError(t, err)
+	dockerfile := string(raw)
+	assert.NotRegexp(t, `chmod (-R )?0?777 /usr/local/bin`, dockerfile)
+	assert.Contains(t, dockerfile, "chmod 0755 /usr/local/bin/fngogen")
+	assert.Contains(t, dockerfile, "chmod 0755 /usr/local/bin/entry-point.sh")
+
+	lines := strings.Split(dockerfile, "\n")
+	user, lastRun, entry := -1, -1, -1
+	for i, line := range lines {
+		switch {
+		case strings.HasPrefix(line, "USER "):
+			user = i
+			assert.Equal(t, "USER 65532:65532", line)
+		case strings.HasPrefix(line, "RUN "):
+			lastRun = i
+		case strings.HasPrefix(line, "ENTRYPOINT "):
+			entry = i
+		}
+	}
+	require.NotEqual(t, -1, user, "no USER instruction")
+	assert.Greater(t, user, lastRun, "USER must follow the last RUN, which needs root")
+	assert.Less(t, user, entry, "USER must precede ENTRYPOINT")
+}

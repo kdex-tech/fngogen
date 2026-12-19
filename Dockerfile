@@ -71,9 +71,16 @@ COPY cmd/ cmd/
 RUN set -eux; \
     GOCACHE=/var/cache/fngogen-build CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -mod=readonly -ldflags="-s -w" -a -o /usr/local/bin/fngogen ./cmd/; \
     rm -rf /var/cache/fngogen-build; \
-    chmod 777 /usr/local/bin/fngogen
+    chmod 0755 /usr/local/bin/fngogen
 
+# The binaries are root-owned and 0755, never world-writable: only the caches
+# above are writable by the user the image runs as.
 COPY entry-point.sh /usr/local/bin/entry-point.sh
-RUN chmod 777 /usr/local/bin/entry-point.sh
+RUN chmod 0755 /usr/local/bin/entry-point.sh
+
+# Run as the UID and GID the codegen Job's PSS-restricted pod already sets
+# (host-manager's PSSRestrictedPodSecurityContext), so the image runs
+# unprivileged wherever it is started. Everything above needs root.
+USER 65532:65532
 
 ENTRYPOINT ["/usr/local/bin/entry-point.sh"]
