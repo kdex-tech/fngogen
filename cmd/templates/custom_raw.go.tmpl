@@ -13,7 +13,9 @@ already run, so the context carries the same claims as in api.Handler.
 To stream correctly:
   - set Content-Type to text/event-stream, then WriteHeader, before the first event;
   - flush each event with http.NewResponseController(w).Flush(); a plain
-    w.(http.Flusher) type assertion fails, because w is wrapped;
+    w.(http.Flusher) type assertion fails, because w is wrapped (take over
+    the connection, likewise, with http.NewResponseController(w).Hijack(),
+    never w.(http.Hijacker));
   - stop when ctx is done (the client disconnected) or when ShuttingDown() is
     closed (the function is draining; the client reconnects elsewhere).
 

@@ -83,6 +83,12 @@ A function's spec also tells the proxy which credentials to admit. Each scheme n
 - Security errors always get the generated answers above.
 - That includes a function whose operations all share a `default` response. ogen then generates `NewError` in your handler and passes security errors to it, not to the error handler. `main.go` wraps your handler so that security errors get the same 401, 403 or 503 (with `Retry-After`) and the same generic body, and never reach your `NewError`. Every other error, such as a body that fails to decode or an error your operation returns, still goes to your `NewError` unchanged. It must set a status code: ogen answers 0 as 200.
 
+### Raw handlers: flush and hijack through `http.NewResponseController`
+
+- ogen wraps the `http.ResponseWriter` it hands every raw handler (`custom_raw.go`) in a status recorder that has only `WriteHeader` and `Unwrap`. So `w.(http.Flusher)` and `w.(http.Hijacker)` fail in every function, whatever its spec.
+- Flush with `http.NewResponseController(w).Flush()`, and take over the connection with `http.NewResponseController(w).Hijack()`. Both reach the server's writer through `Unwrap`, including through the extra wrapper `main.go` adds when the operations share a `default` response.
+- A library that type-asserts `http.Hijacker` on the writer it is given can't upgrade the connection in a raw handler.
+
 ### Claims and logs (#25, #26, #30)
 
 - Read the verified token's claims with `ctx.Value(UserContextKey).(jwt.MapClaims)`. They are set only when a non-empty alternative admitted the call: the caller is entitled.

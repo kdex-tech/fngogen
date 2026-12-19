@@ -258,7 +258,12 @@ func (w *securityWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
-// Flush and Unwrap keep an event stream flushing through the wrapper.
+// Flush and Unwrap keep an event stream flushing through the wrapper. There
+// is no Hijack, on purpose: ogen's own status recorder, which wraps this
+// writer before any handler sees it, hides Hijacker (and Flusher) from a type
+// assertion in every function anyway. http.NewResponseController(w).Hijack()
+// and .Flush() reach the server's writer through the Unwrap chain; see
+// docs/function-authors.md.
 func (w *securityWriter) Flush() {
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
