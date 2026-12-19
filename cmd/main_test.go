@@ -326,8 +326,10 @@ func TestGenerate_SecurityExposesServerOptionsSeam(t *testing.T) {
 	if !assert.NoError(t, err) {
 		return
 	}
-	assert.Contains(t, string(mainSrc), "NewSecurity(), ServerOptions()...)",
-		"generated main.go must thread ServerOptions() into NewServer alongside NewSecurity()")
+	assert.Contains(t, string(mainSrc), "NewSecurity(), serverOptions()...)",
+		"generated main.go must thread serverOptions() into NewServer alongside NewSecurity()")
+	assert.Contains(t, string(mainSrc), "api.WithErrorHandler(SecurityErrorHandler)}, ServerOptions()...)",
+		"serverOptions() must append the author's ServerOptions() after the generated ones")
 
 	customSrc, err := os.ReadFile("cmd/custom.go")
 	if !assert.NoError(t, err) {
@@ -473,7 +475,7 @@ func TestGenerate_SSEWithSecurityBuilds(t *testing.T) {
 	if !assert.NoError(t, err) {
 		return
 	}
-	assert.Contains(t, string(mainSrc), "api.NewServer(NewHandler(), NewRawHandler(), NewSecurity(), ServerOptions()...)")
+	assert.Contains(t, string(mainSrc), "api.NewServer(NewHandler(), NewRawHandler(), NewSecurity(), serverOptions()...)")
 
 	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); !assert.NoError(t, err, string(out)) {
 		return
@@ -1196,6 +1198,70 @@ func TestJWKSRotation(t *testing.T) {
 	runProbe(t, "jwks_rotation", probe)
 }
 
+// TestGenerate_BearerForbiddenIs403 is kdex-tech/fngogen#21: the host's denial
+// contract tells 401 (authenticate) from 403 (authenticated, not permitted),
+// and MCP clients answer a 401 by re-authorizing. A valid FAT that satisfies
+// none of the operation's alternatives is a 403; a missing, invalid or expired
+// token stays a 401. The probe drives the generated main() over HTTP.
+func TestGenerate_BearerForbiddenIs403(t *testing.T) {
+	generateFixture(t, "t45", "../../test-fixtures/openapi-spec-bearer.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"net/http"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestForbidden(t *testing.T) {
+	priv := startTestJWKS(t)
+	base := startFunction(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		token string
+		want  int
+	}{
+		{"no token", "", http.StatusUnauthorized},
+		{"bad signature", mintTestJWT(t, other, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": exp}), http.StatusUnauthorized},
+		{"expired", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(-time.Hour).Unix()}), http.StatusUnauthorized},
+		{"malformed entitlements claim", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": 1, "exp": exp}), http.StatusUnauthorized},
+		{"lacks the entitlements", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo"}, "exp": exp}), http.StatusForbidden},
+		{"no entitlements", mintTestJWT(t, priv, jwt.MapClaims{"exp": exp}), http.StatusForbidden},
+		{"holds the entitlements", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": exp}), http.StatusInternalServerError},
+	} {
+		req, err := http.NewRequest("PUT", base+"/v1/users/u1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.name, resp.StatusCode, tc.want)
+		}
+	}
+}
+`
+	runProbe(t, "forbidden", probe)
+}
+
 // TestGenerate_BearerBindsRequirementPlaceholders is kdex-tech/fngogen#15: the
 // generated security must bind each {placeholder} in an operation's
 // requirements from the request -- the op's x-entitlement-binding chain, else
@@ -1763,8 +1829,10 @@ func captureOutput(t *testing.T, fn func()) string {
 
 // assertAdmitted sends req and checks security's verdict. Admitted means the
 // request reached the generated stub, which answers 500 (not implemented);
-// refused is ogen's 401. Anything else -- a 404 from a routing miss, a 400 --
-// is neither, so it must not count as a pass for either side.
+// refused is a 401 (no valid token) or a 403 (a valid token that is not
+// permitted; TestGenerate_BearerForbiddenIs403 tells the two apart). Anything
+// else -- a 404 from a routing miss, a 400 -- is neither, so it must not count
+// as a pass for either side.
 func assertAdmitted(t *testing.T, req *http.Request, admitted bool, format string, args ...any) {
 	t.Helper()
 	resp, err := http.DefaultClient.Do(req)
@@ -1772,12 +1840,12 @@ func assertAdmitted(t *testing.T, req *http.Request, admitted bool, format strin
 		t.Fatalf("%s: %v", fmt.Sprintf(format, args...), err)
 	}
 	_ = resp.Body.Close()
-	want := http.StatusUnauthorized
+	ok := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
 	if admitted {
-		want = http.StatusInternalServerError
+		ok = resp.StatusCode == http.StatusInternalServerError
 	}
-	if resp.StatusCode != want {
-		t.Errorf("%s: status %d, want %d (admitted=%v)", fmt.Sprintf(format, args...), resp.StatusCode, want, admitted)
+	if !ok {
+		t.Errorf("%s: status %d (admitted=%v)", fmt.Sprintf(format, args...), resp.StatusCode, admitted)
 	}
 }
 `

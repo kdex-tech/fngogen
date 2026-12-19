@@ -27,7 +27,7 @@ import (
 )
 
 func main() {
-	srv, err := api.NewServer(NewHandler(){{if .Raw}}, NewRawHandler(){{end}}{{if .Security}}, NewSecurity(), ServerOptions()...{{end}})
+	srv, err := api.NewServer(NewHandler(){{if .Raw}}, NewRawHandler(){{end}}{{if .Security}}, NewSecurity(), serverOptions()...{{end}})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -105,6 +105,46 @@ func shutdownGrace() time.Duration {
 }
 
 {{if .Security}}
+// serverOptions is the generated server options, then the author's
+// ServerOptions(): SecurityErrorHandler comes first, so an author's
+// api.WithErrorHandler replaces it. Such a handler should pass the errors it
+// doesn't handle itself to SecurityErrorHandler.
+func serverOptions() []api.ServerOption {
+	return append([]api.ServerOption{api.WithErrorHandler(SecurityErrorHandler)}, ServerOptions()...)
+}
+
+// SecurityErrorHandler answers 403 when a valid token satisfied none of the
+// operation's security alternatives -- authenticated, not permitted -- and
+// leaves every other error to ogen's default handler, which answers 401 for a
+// missing or invalid token. The host's denial contract tells the two apart,
+// and clients answer a 401 by re-authenticating. See kdex-tech/fngogen#21.
+func SecurityErrorHandler(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, ogenerrors.ErrSecurityRequirementIsNotSatisfied) {
+		if o, ok := r.Context().Value(authOutcomeContextKey{}).(*authOutcome); ok && o.forbidden {
+			writeErrorMessage(w, http.StatusForbidden, "forbidden")
+			return
+		}
+	}
+	ogenerrors.DefaultErrorHandler(ctx, w, r, err)
+}
+
+// writeErrorMessage answers with ogen's error body shape, for a fixed message.
+func writeErrorMessage(w http.ResponseWriter, code int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_, _ = fmt.Fprintf(w, "{\"error_message\":%q}", message)
+}
+
+// authOutcome is what the security handler found for one request: forbidden
+// is set when a valid token satisfied none of the operation's alternatives.
+// bindRequestPlaceholders puts one on every request's context; ogen discards
+// the context of a skipped security handler, so it is a pointer.
+type authOutcome struct {
+	forbidden bool
+}
+
+type authOutcomeContextKey struct{}
+
 type security struct {
 	audience string
 	checker entitlements.EntitlementsChecker
@@ -296,6 +336,7 @@ func bindRequestPlaceholders(srv *api.Server) http.Handler {
 			b := requestBinding(r, route)
 			ctx := context.WithValue(r.Context(), bindingContextKey{}, b)
 			ctx = context.WithValue(ctx, routeKeyContextKey{}, r.Method+" "+route.PathPattern())
+			ctx = context.WithValue(ctx, authOutcomeContextKey{}, &authOutcome{})
 			r = r.WithContext(ctx)
 		}
 		srv.ServeHTTP(w, r)
@@ -384,24 +425,27 @@ func (s *security) parseJWT(tokenString string) (*jwt.Token, error) {
 //
 // A token that fails verification is an error, which ogen answers with 401. A
 // valid token that satisfies none of the operation's alternatives is skipped
-// (ogenerrors.ErrSkipServerSecurity): ogen then answers 401 unless the
-// operation also declares an empty alternative ({}), in which case the call
-// proceeds as anonymous, without the token's claims. See kdex-tech/fngogen#18.
+// (ogenerrors.ErrSkipServerSecurity): ogen then refuses the call -- with 403,
+// see SecurityErrorHandler -- unless the operation also declares an empty
+// alternative ({}), in which case the call proceeds as anonymous, without the
+// token's claims. See kdex-tech/fngogen#18 and #21.
 func (s *security) HandleBearer(ctx context.Context, operationName api.OperationName, t api.Bearer) (context.Context, error) {
 	token, err := s.parseJWT(t.Token)
 	if err != nil || !token.Valid {
 		return nil, fmt.Errorf("invalid token: %w", err)
 	}
 
-	ctx = context.WithValue(ctx, RequestTokenContextKey, t.Token)
-	ctx, ok, err := s.authorize(ctx, token.Claims.(jwt.MapClaims))
+	authed, ok, err := s.authorize(context.WithValue(ctx, RequestTokenContextKey, t.Token), token.Claims.(jwt.MapClaims))
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
+		if o, found := ctx.Value(authOutcomeContextKey{}).(*authOutcome); found {
+			o.forbidden = true
+		}
 		return nil, ogenerrors.ErrSkipServerSecurity
 	}
-	return ctx, nil
+	return authed, nil
 }
 
 // authorize checks the token's entitlements against each of the requested
