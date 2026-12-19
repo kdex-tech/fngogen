@@ -156,6 +156,10 @@ func NewSecurity() *security {
 	}
 }
 
+// jwksRefreshRateLimit is the least time between two JWKS fetches triggered by
+// unknown kids.
+const jwksRefreshRateLimit = time.Minute
+
 // fetchJWKSWithBackoff calls keyfunc.Get with exponential backoff (1s, 2s,
 // 4s, 8s, 16s, 32s — ~63s cumulative). It returns the first successful
 // JWKS or the last error after maxAttempts. This is the startup-only
@@ -169,6 +173,16 @@ func fetchJWKSWithBackoff(jwksURL string) (*keyfunc.JWKS, error) {
 	for {
 		jwks, err := keyfunc.Get(jwksURL, keyfunc.Options{
 			RefreshInterval: 15 * time.Minute,
+			// A token whose kid the last fetch didn't carry triggers a
+			// refresh, so a host key rotation is picked up at once rather
+			// than at the next RefreshInterval tick. Rate limited: tokens
+			// with made-up kids queue at most one fetch per
+			// jwksRefreshRateLimit. See kdex-tech/fngogen#27.
+			RefreshUnknownKID: true,
+			RefreshRateLimit:  jwksRefreshRateLimit,
+			RefreshErrorHandler: func(err error) {
+				log.Printf("JWKS refresh from %s failed: %v", jwksURL, err)
+			},
 		})
 		if err == nil {
 			return jwks, nil

@@ -1086,6 +1086,116 @@ func TestDebugRedaction(t *testing.T) {
 	runProbe(t, "debug_redaction", probe)
 }
 
+// TestGenerate_BearerRefreshesJWKSOnUnknownKID is kdex-tech/fngogen#27: when
+// the host rotates its signing key, a FAT signed with the new key must be
+// accepted at once, not after the next 15-minute refresh. An unknown kid
+// triggers a refresh, rate limited so that tokens with made-up kids cannot
+// drive fetches of the JWKS.
+func TestGenerate_BearerRefreshesJWKSOnUnknownKID(t *testing.T) {
+	generateFixture(t, "t44", "../../test-fixtures/openapi-spec-bearer.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	entitlements "github.com/kdex-tech/entitlements/go"
+
+	"function/api"
+)
+
+func TestJWKSRotation(t *testing.T) {
+	newKey := func() *ecdsa.PrivateKey {
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	b64 := base64.RawURLEncoding.EncodeToString
+	jwk := func(kid string, k *ecdsa.PrivateKey) string {
+		return fmt.Sprintf(` + "`" + `{"kty":"EC","crv":"P-256","kid":%q,"alg":"ES256","use":"sig","x":%q,"y":%q}` + "`" + `,
+			kid, b64(k.X.FillBytes(make([]byte, 32))), b64(k.Y.FillBytes(make([]byte, 32))))
+	}
+	old, rotated := newKey(), newKey()
+	var mu sync.Mutex
+	keys := []string{jwk("old", old)}
+	var fetches atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fetches.Add(1)
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, ` + "`" + `{"keys":[%s]}` + "`" + `, strings.Join(keys, ","))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("AUDIENCE", "https://fn.example.test")
+	t.Setenv("ISSUER", "https://host.example.test")
+	t.Setenv("JWKS_URL", srv.URL)
+	s := NewSecurity()
+
+	mint := func(kid string, k *ecdsa.PrivateKey) string {
+		tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
+			"sub": "alice", "aud": "https://fn.example.test", "iss": "https://host.example.test",
+			"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
+			"entitlements": []string{"foo", "bar"},
+		})
+		tok.Header["kid"] = kid
+		signed, err := tok.SignedString(k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signed
+	}
+	ctx := context.WithValue(context.Background(), routeKeyContextKey{}, "PUT /v1/users/{id}")
+	ctx = context.WithValue(ctx, bindingContextKey{}, entitlements.Binding{"id": "u1"})
+	call := func(token string) error {
+		_, err := s.HandleBearer(ctx, "op", api.Bearer{Token: token})
+		return err
+	}
+
+	if err := call(mint("old", old)); err != nil {
+		t.Fatalf("token signed with the current key: %v", err)
+	}
+
+	mu.Lock()
+	keys = []string{jwk("rotated", rotated)}
+	mu.Unlock()
+	if err := call(mint("rotated", rotated)); err != nil {
+		t.Fatalf("token signed with the rotated key: %v", err)
+	}
+
+	// The rotation used up the refresh the rate limit allows; made-up kids
+	// may queue at most one more.
+	before := fetches.Load()
+	for i := 0; i < 20; i++ {
+		if err := call(mint(fmt.Sprintf("forged-%d", i), newKey())); err == nil {
+			t.Fatal("a token with an unknown kid was accepted")
+		}
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := fetches.Load() - before; n > 1 {
+		t.Errorf("unknown kids drove %d JWKS fetches, want at most 1", n)
+	}
+}
+`
+	runProbe(t, "jwks_rotation", probe)
+}
+
 // TestGenerate_BearerBindsRequirementPlaceholders is kdex-tech/fngogen#15: the
 // generated security must bind each {placeholder} in an operation's
 // requirements from the request -- the op's x-entitlement-binding chain, else
