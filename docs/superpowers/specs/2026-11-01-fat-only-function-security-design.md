@@ -98,8 +98,8 @@ A KDexFunction's `spec.api` may declare several security schemes on an operation
    - `HandleBearer` verifies the JWT as today: JWKS, `aud`, `iss`, required `exp`.
    - It then authorizes on `entitlements` against the operation's alternatives from `operationRequirements`. Placeholder binding applies to each alternative as today.
    - A missing `entitlements` claim is treated as an empty list, not as an error.
-   - **On no alternative satisfied, return `ogenerrors.ErrSkipServerSecurity`.** For an op without `{}`, ogen then answers 401 exactly as before. For an op with `{}`, the request proceeds without claims.
-   - An invalid token (signature, `aud`, `iss`, `exp`) stays a hard error.
+   - **On no alternative satisfied, return `ogenerrors.ErrSkipServerSecurity`.** For an op without `{}`, ogen then refuses the call, and the generated error handler answers 403: the token is valid, the caller is not permitted (fngogen#21). For an op with `{}`, the request proceeds without claims.
+   - An invalid token (signature, `aud`, `iss`, `exp`) stays a hard error, answered 401.
 4. **Delete the other handlers.** Remove `handleApiKey`, `HandleApiKey*`, `HandleOAuth2` and `HandleOpenIdConnect`, the PASETO key fetching (`PASETO_PKS_URL`) and the token-prefix restore. Also remove the `APIKey*Security` / `OAuth2Security` / `OpenIdConnectSecurity` template flags.
 5. **Keep** `RequestTokenContextKey` / `RequestTokenFromContext` (the FAT is what `kdexauth.Exchange` forwards) and the verified token's claims under `UserContextKey` (set directly; there is one handler per call, so nothing is merged).
 6. **This supersedes the interim fix.** The unpushed interim commit `0ddd4f8` (oauth2/oidc → `entitlements`) stops mattering once those handlers are gone. Its test `TestGenerate_OAuth2ReadsEntitlements` is reworked to assert the new behavior for an oauth2-declared fixture: an `entitlements` token is admitted, and tokens with only `scope` or `scopes` are refused.
@@ -134,7 +134,7 @@ Record:
   - `[{bearer:[a]},{bearer:[b,c]}]`: holding `a` alone is admitted, holding `b,c` is admitted, holding `b` alone is refused. This pins the anti-goal.
   - `[{}, {bearer:[a]}]`: no token is admitted; a FAT without `a` is admitted, with no claims in context; a FAT with `a` is admitted, with claims in context.
   - An oauth2-only and an apiKey-only fixture: an `entitlements` FAT is admitted. A PASETO in `X-API-TOKEN` / `X-API-Key` / `api_token` with any `scp` is refused.
-  - A FAT with no `entitlements` claim on a required op → 401, not 500.
+  - A FAT with no `entitlements` claim on a required op → 403, not 500 (401 before fngogen#21).
   - Placeholder binding (`TestGenerate_BearerBindsRequirementPlaceholders`) still passes.
 - fnnodejsgen: emitted-code tests for the same matrix, as far as its test harness allows.
 
@@ -157,10 +157,9 @@ The function cannot mirror the gate's per-scheme buckets exactly (see the table 
 
 - **fnnodejsgen placeholder binding is out of scope.** fnnodejsgen has no `x-entitlement-binding` support today, and nothing in the fleet uses fnnodejsgen. "Behave identically" here covers the credential and scheme handling only. A follow-up issue tracks binding parity.
 - **HTTP status codes stay as each generator has them.**
-  - fngogen answers 401 for every security failure, through ogen.
+  - fngogen answered 401 for every security failure, through ogen. *Superseded by fngogen#21 (0.8.0):* fngogen now answers 401 for a missing or invalid token and 403 for a valid token that satisfies no alternative, like fnnodejsgen. See "Status codes and runtime behaviour since 0.8.0" below.
   - fnnodejsgen answers 401 for a missing or invalid token and 403 for an entitlements mismatch.
-  - The "FAT with no `entitlements` claim" test therefore expects 401 in fngogen and 403 in fnnodejsgen.
-  - Aligning fngogen with the denial contract's 401/403 split needs a custom ogen error handler. That is a separate follow-up.
+  - The "FAT with no `entitlements` claim" test therefore expects 403 in both generators.
 - **The function does not add the gate's `functions:<basePath>:read` identity check.**
   - Adding it could refuse existing gate-bypassing callers whose client holds no such grant, e.g. eum → blobsqlite with resource `/db/v1`.
   - Whether bypass paths should carry that check is a separate follow-up.
@@ -176,3 +175,25 @@ The function cannot mirror the gate's per-scheme buckets exactly (see the table 
 - Whether the rewrite also normalizes a `bearer` scheme that has a different component name.
 - How fnnodejsgen's tests exercise the emitted auth (text assertions vs. running the emitted code).
 - Version bumps: fngogen minor (behavior change for apiKey/oauth2/oidc declarations), fnnodejsgen minor.
+
+## Status codes and runtime behaviour since 0.8.0
+
+Added after this design, by the fngogen 0.8.0 issues and their quad. fnnodejsgen has none of them yet (parity is tracked under fngogen#33).
+
+- **Denials** (fngogen#21, #23). The generated `SecurityErrorHandler` answers every security error:
+  - 401 `{"error_message":"unauthorized"}` for a missing or invalid token. Why verification failed goes to the function's log only, quoted and capped in length, never to the client.
+  - 403 `{"error_message":"forbidden"}` for a valid token that satisfies none of an operation's alternatives, on an operation without `{}`. On an operation with `{}`, such a token still proceeds as anonymous, without claims.
+  - 503 with `Retry-After` while the host's JWKS has not loaded (below).
+- **Startup without the JWKS** (fngogen#28). The function starts even when the host's JWKS is unreachable, because a fatal exit poisons an immutable Knative Revision.
+  - Until the JWKS loads, a call presenting a token to a secured operation is answered 503, with `Retry-After` set to the loader's current backoff (1 s, doubling, at most 30 s, each sleep jittered by up to 25%). It is never verify-skipped or served as anonymous.
+  - A call without a token to an operation with `{}` or `security: []` is served.
+  - A JWKS with no usable public signing key (empty, every key dropped, or larger than 1 MiB) counts as not loaded. On a later refresh it leaves the previous keys in place.
+- **Leeway** (fngogen#29). `exp`, `nbf` and `iat` are checked with a leeway of `CLOCK_SKEW_SECONDS`, default 30, at most 300. A negative, unparsable or larger value is logged and replaced by the default. `iat` may not be in the future beyond the leeway. `SHUTDOWN_GRACE_SECONDS` is bounded the same way (default 20, at most 300).
+- **Error-handler composition** (fngogen#21, #23, #28). `main.go` applies the author's `ServerOptions()` first and `api.WithErrorHandler(SecurityErrorHandler)` last, so the generated handler always answers security errors. Every other error goes to `NonSecurityErrorHandler`, a variable in `main.go` that `custom.go` may set, else to ogen's default handler. fngogen refuses to generate a secured function whose hand-written files call `WithErrorHandler`, because that handler would silently stop being called.
+
+### Known limits
+
+- **A revoked key stays trusted while the host is unreachable.** After the JWKS has loaded, keyfunc keeps the last keys when a refresh fails, and logs the failure. A key the host revoked stays trusted until a refresh succeeds. This is inherent to caching the JWKS; there is no maximum staleness.
+- **A rotated kid can wait up to a minute.** An unknown kid triggers at most one JWKS fetch per minute. A token signed with a newly rotated key that arrives inside that window, for example right after a forged unknown kid used the fetch, gets 401 until the window passes.
+- **Convenient errors bypass the error handler.** When every operation shares a `default` response, ogen v1.27 generates `Handler.NewError` and answers security errors through it, not through the server's error handler. Those functions don't get the 401/403/503 split: the refusal holds, with whatever status the author's `NewError` returns (the generated stub's 500). An author's `NewError` must not echo `err.Error()`, which carries the verification detail, and must set a status code: ogen answers a zero one as 200.
+- **The redaction and JWKS helpers are generated into every function.** Moving them into `runtime/kdexauth`, so a security fix ships without regenerating every function, is tracked under fngogen#33.

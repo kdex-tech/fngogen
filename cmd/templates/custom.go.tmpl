@@ -7,9 +7,18 @@ IMPLEMENTATION INSTRUCTIONS:
 
 Make customHandler implement the api.Handler interface.
 If you want to iterate you can always temporarily call the methods of defaultHandler.
+{{- if .Security}}
 
-HINT: To see how to extract security claims (like UserID) from the context, check
-the generated implementations in `default.go`.
+HINT: On an operation that declares security, a handler reads the verified
+token's claims from the context, when a non-empty alternative admitted the
+call (an operation that also declares {} may run without them):
+
+	claims, ok := ctx.Value(UserContextKey).(jwt.MapClaims)
+
+and the raw token, to exchange it for one addressed to another function, with
+RequestTokenFromContext(ctx). Do not log claim values: they carry PII. See
+main.go.
+{{- end}}
 
 NOTE: This file will NOT be overwritten on regeneration.
 */
