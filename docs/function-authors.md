@@ -60,6 +60,7 @@ These apply to every function whose spec declares security, at its next regenera
   ```
 
 - Security errors always get the generated answers above.
+- That includes a function whose operations all share a `default` response. ogen then generates `NewError` in your handler and passes security errors to it, not to the error handler. `main.go` wraps your handler so that security errors get the same 401, 403 or 503 (with `Retry-After`) and the same generic body, and never reach your `NewError`. Every other error, such as a body that fails to decode or an error your operation returns, still goes to your `NewError` unchanged. It must set a status code: ogen answers 0 as 200.
 
 ### Claims and logs (#26, #30)
 
@@ -76,5 +77,4 @@ These apply to every function whose spec declares security, at its next regenera
 
 - **A revoked key stays trusted while the host is unreachable.** Once the JWKS has loaded, the function keeps the last keys when a refresh fails. A key the host revoked is trusted until a refresh succeeds.
 - **A rotated key can wait up to a minute.** An unknown `kid` triggers at most one JWKS fetch a minute. A token signed with a just-rotated key can get 401 until that window passes; a retry then succeeds.
-- **A shared `default` response bypasses the generated error handler.** When every operation declares the same `default` response, ogen generates `NewError` in your handler and answers security errors through it. Those functions don't get 401, 403 or 503: the call is refused with whatever `NewError` returns (500 from the generated stub). Your `NewError` must set a status code (ogen answers 0 as 200) and must not echo `err.Error()`, which carries the reason a token was refused.
 - **fnnodejsgen** has none of the 0.8.0 changes above yet (#33).

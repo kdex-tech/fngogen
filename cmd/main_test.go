@@ -326,6 +326,21 @@ func Test_valueStub(t *testing.T) {
 	assert.Equal(t, "*new(api.Error)", valueStub("api.Error"))
 }
 
+func Test_newErrorType(t *testing.T) {
+	got, err := newErrorType([]MethodData{{Name: "GetItem", Returns: "(*api.Item, error)"}, {Name: "NewError", Returns: "*api.FailureStatusCode"}})
+	require.NoError(t, err)
+	assert.Equal(t, "api.FailureStatusCode", got)
+
+	got, err = newErrorType([]MethodData{{Name: "GetItem", Returns: "(*api.Item, error)"}})
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	for _, returns := range []string{"*api.Failure", "api.FailureStatusCode", "*api.FailureStatusCodeWithHeaders"} {
+		_, err = newErrorType([]MethodData{{Name: "NewError", Returns: returns}})
+		assert.ErrorContains(t, err, "NewError returns "+returns, returns)
+	}
+}
+
 func TestRun_RejectsInvalidAPIImport(t *testing.T) {
 	err := run([]string{"--spec", "openapi-spec.json", "-api-import", "example.com/svc/oas"})
 	assert.ErrorContains(t, err, "api-import")

@@ -308,26 +308,43 @@ func TestGenerate_FreeFormSchemasBuild(t *testing.T) {
 	}
 }
 
-// TestGenerate_SharedDefaultResponseBuilds is kdex-tech/fngogen#31: a default
-// response shared by every operation makes ogen add "convenient errors", a
-// Handler.NewError(ctx, err) *<Schema>StatusCode. Its stub must return a
-// status-code value, not an error, and an unimplemented operation must still
-// answer 500 through it. The fixture secures one operation, so the generated
-// security builds and runs alongside NewError.
-//
-// KNOWN LIMIT, pinned here: with convenient errors, ogen v1.27 answers
-// security errors through Handler.NewError, not the server's error handler,
-// so SecurityErrorHandler's 401/403/503 split does not apply: the stub
-// answers every refusal 500, without the verification detail. The refusal
-// still holds.
-func TestGenerate_SharedDefaultResponseBuilds(t *testing.T) {
+// TestGenerate_SharedDefaultResponseSecurityErrorsWin: a default response
+// shared by every operation makes ogen add "convenient errors", a
+// Handler.NewError(ctx, err) *<Schema>StatusCode, whose stub must return a
+// status-code value (kdex-tech/fngogen#31). ogen v1.27 then answers security
+// errors through NewError, not the server's error handler. main.go wraps the
+// author's handler so that security errors still get exactly
+// SecurityErrorHandler's answer -- 401, 403, 503 with Retry-After, generic
+// bodies -- and never reach the author's NewError, which here echoes
+// err.Error(); every other error still does. See kdex-tech/fngogen#21, #23
+// and #28.
+func TestGenerate_SharedDefaultResponseSecurityErrorsWin(t *testing.T) {
 	generateFixture(t, "openapi-spec-default-response.json")
 
+	// The scaffolded custom.go, with the NewError stub, builds.
 	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); !assert.NoError(t, err, string(out)) {
 		return
 	}
+	mainSrc, err := os.ReadFile("cmd/main.go")
+	require.NoError(t, err)
+	assert.Contains(t, string(mainSrc), "api.NewServer(securityErrorsFirst{NewHandler()}, NewSecurity(), serverOptions()...)")
+
+	require.NoError(t, os.WriteFile("cmd/custom.go", []byte(probeSource(t, "default_response_custom")), 0644))
 	writeJWTProbeHelpers(t)
 	runProbeFile(t, "default_response")
+}
+
+// TestGenerate_NoDefaultResponseOmitsSecurityErrorsFirst: without a shared
+// default response there is no NewError, and main.go passes the author's
+// handler to api.NewServer as before.
+func TestGenerate_NoDefaultResponseOmitsSecurityErrorsFirst(t *testing.T) {
+	generateFixture(t, "openapi-spec-bearer.json")
+
+	mainSrc, err := os.ReadFile("cmd/main.go")
+	require.NoError(t, err)
+	code := withoutComments(t, mainSrc)
+	assert.NotContains(t, code, "securityErrorsFirst")
+	assert.NotContains(t, code, "securityWriter")
 }
 
 // TestGenerate_EnvSecondsBounded: SHUTDOWN_GRACE_SECONDS and

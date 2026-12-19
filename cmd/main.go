@@ -55,6 +55,12 @@ type TemplateData struct {
 	// keyed "METHOD /path". See kdex-tech/fngogen#15.
 	EntitlementBindings map[string]map[string][]BindingSource
 	Methods             []MethodData
+	// NewErrorType is T when the spec is secured and ogen's Handler has
+	// NewError(ctx, err) *T -- convenient errors, for a default response
+	// every operation shares -- and "" otherwise. ogen then answers
+	// security errors through NewError, so main.go wraps the author's
+	// handler in securityErrorsFirst. See kdex-tech/fngogen#21.
+	NewErrorType string
 	// OperationRequirements is every operation's security alternatives,
 	// keyed "METHOD /path", which the generated HandleBearer authorizes
 	// from. See operationRequirements and kdex-tech/fngogen#18.
@@ -186,6 +192,9 @@ func run(args []string) error {
 		if err := refuseAuthorErrorHandler(*targetPtr); err != nil {
 			return err
 		}
+		if templateData.NewErrorType, err = newErrorType(methods); err != nil {
+			return err
+		}
 	}
 
 	if err := generateSourceFile(mainTemplate, templateData, *targetPtr, "main.go", true); err != nil {
@@ -278,6 +287,24 @@ func valueStub(typ string) string {
 	default:
 		return "*new(" + typ + ")"
 	}
+}
+
+// newErrorType returns T when methods, ogen's Handler, has NewError(ctx, err)
+// *T, and "" when it has no NewError. T must be a <Schema>StatusCode, which
+// securityErrorsFirst answers a security error with: any other NewError
+// result is an error, rather than a function whose security errors would
+// reach the author's NewError. See kdex-tech/fngogen#21.
+func newErrorType(methods []MethodData) (string, error) {
+	for _, m := range methods {
+		if m.Name != "NewError" {
+			continue
+		}
+		if !strings.HasPrefix(m.Returns, "*"+targetPkg+".") || !strings.HasSuffix(m.Returns, "StatusCode") {
+			return "", fmt.Errorf("ogen's Handler.NewError returns %s, not a pointer to a <Schema>StatusCode: the generated security error handling cannot answer through it", m.Returns)
+		}
+		return strings.TrimPrefix(m.Returns, "*"), nil
+	}
+	return "", nil
 }
 
 // selectorPackages returns the local names of the packages a method signature

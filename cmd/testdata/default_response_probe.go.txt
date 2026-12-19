@@ -1,62 +1,120 @@
 package main
 
 import (
-	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-
-	"function/api"
 )
 
-// creator implements the secured POST, so an admitted call answers 204.
-type creator struct{ *defaultHandler }
-
-func (creator) GenV1ItemsPost(context.Context, *api.Item) error { return nil }
-
+// TestDefaultResponse drives the generated main() of a function whose
+// operations share a default response, so ogen answers security errors
+// through Handler.NewError. The author's NewError (custom.go) echoes
+// err.Error() with 418. Security errors must get exactly what
+// SecurityErrorHandler sends -- status, body, Retry-After -- without reaching
+// that NewError; every other error must still reach it.
 func TestDefaultResponse(t *testing.T) {
 	priv := startTestJWKS(t)
-	srv, err := api.NewServer(creator{&defaultHandler{}}, NewSecurity(), serverOptions()...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts := httptest.NewServer(bindRequestPlaceholders(srv))
-	t.Cleanup(ts.Close)
+	jwksURL := os.Getenv("JWKS_URL")
+	var up atomic.Bool
+	gate := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !up.Load() {
+			http.Error(w, "host starting", http.StatusServiceUnavailable)
+			return
+		}
+		http.Redirect(w, r, jwksURL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(gate.Close)
+	t.Setenv("JWKS_URL", gate.URL)
+	base := startFunction(t)
+
 	exp := time.Now().Add(time.Hour).Unix()
-	for _, tc := range []struct {
-		name, method, token string
-		want                int
-	}{
-		{"unsecured, unimplemented", "GET", "", http.StatusInternalServerError},
-		{"secured, no token", "POST", "", http.StatusInternalServerError},
-		{"secured, lacking the entitlement", "POST", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"x"}, "exp": exp}), http.StatusInternalServerError},
-		{"secured, expired", "POST", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"items:write"}, "exp": time.Now().Add(-time.Hour).Unix()}), http.StatusInternalServerError},
-		{"secured, admitted", "POST", mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"items:write"}, "exp": exp}), http.StatusNoContent},
-	} {
-		req, err := http.NewRequest(tc.method, ts.URL+"/v1/items", strings.NewReader(`{"id":"i1"}`))
+	writer := mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"items:write"}, "exp": exp})
+	underEntitled := mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"x"}, "exp": exp})
+	expired := mintTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"items:write"}, "exp": time.Now().Add(-time.Hour).Unix()})
+
+	type answer struct {
+		status      int
+		body        string
+		contentType string
+		retryAfter  string
+	}
+	call := func(method, token, body string) answer {
+		t.Helper()
+		req, err := http.NewRequest(method, base+"/v1/items", strings.NewReader(body))
 		if err != nil {
 			t.Fatal(err)
 		}
 		req.Header.Set("Content-Type", "application/json")
-		if tc.token != "" {
-			req.Header.Set("Authorization", "Bearer "+tc.token)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
 		}
-		body, _ := io.ReadAll(resp.Body)
+		b, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if resp.StatusCode != tc.want {
-			t.Errorf("%s: status %d, want %d", tc.name, resp.StatusCode, tc.want)
+		return answer{resp.StatusCode, string(b), resp.Header.Get("Content-Type"), resp.Header.Get("Retry-After")}
+	}
+	// securityAnswer checks a refusal is SecurityErrorHandler's, byte for
+	// byte, and that the author's NewError never saw it.
+	securityAnswer := func(name string, got answer, status int, message string) {
+		t.Helper()
+		want := `{"error_message":"` + message + `"}`
+		if got.status != status || got.body != want || got.contentType != "application/json" {
+			t.Errorf("%s: %d %q (%s); want %d %s (application/json)", name, got.status, got.body, got.contentType, status, want)
 		}
-		if strings.Contains(string(body), "token") || strings.Contains(string(body), "security") {
-			t.Errorf("%s: the body echoes the refusal's detail: %s", tc.name, body)
+		if calls := takeNewErrorCalls(); len(calls) != 0 {
+			t.Errorf("%s: the author's NewError was called with %q", name, calls)
+		}
+	}
+	const item = `{"id":"i1"}`
+
+	// The JWKS has not loaded: 503 with Retry-After, as SecurityErrorHandler.
+	got := call("POST", writer, item)
+	securityAnswer("JWKS not loaded, with a token", got, http.StatusServiceUnavailable, "token verifier unavailable")
+	if got.retryAfter == "" {
+		t.Errorf("JWKS not loaded, with a token: no Retry-After")
+	}
+
+	up.Store(true)
+	for deadline := time.Now().Add(15 * time.Second); ; {
+		if got := call("POST", writer, item); got.status == http.StatusNoContent {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("JWKS available again: an entitled call answers %d %q, want 204", got.status, got.body)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	_ = takeNewErrorCalls() // the 503s of the wait
+
+	securityAnswer("missing token", call("POST", "", item), http.StatusUnauthorized, "unauthorized")
+	securityAnswer("expired token", call("POST", expired, item), http.StatusUnauthorized, "unauthorized")
+	securityAnswer("under-entitled token, no {}", call("POST", underEntitled, item), http.StatusForbidden, "forbidden")
+
+	if got := call("PUT", underEntitled, item); got.status != http.StatusNoContent {
+		t.Errorf("under-entitled token, with {}: %d %q, want 204 (admitted as anonymous)", got.status, got.body)
+	}
+	if calls := takeNewErrorCalls(); len(calls) != 0 {
+		t.Errorf("under-entitled token, with {}: the author's NewError was called with %q", calls)
+	}
+
+	// Errors that aren't security errors still reach the author's NewError.
+	for _, tc := range []struct{ name, method, token, body, want string }{
+		{"an operation's error", "GET", "", "", "not implemented"},
+		{"a body that fails to decode", "POST", writer, "{", "decode request"},
+	} {
+		got := call(tc.method, tc.token, tc.body)
+		calls := takeNewErrorCalls()
+		if got.status != 418 || len(calls) != 1 || !strings.Contains(calls[0], tc.want) {
+			t.Errorf("%s: %d %q, NewError calls %q; want the author's 418, once, for %q", tc.name, got.status, got.body, calls, tc.want)
 		}
 	}
 }

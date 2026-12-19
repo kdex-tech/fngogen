@@ -1,0 +1,58 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"sync"
+
+	"github.com/golang-jwt/jwt/v5"
+
+	"function/api"
+)
+
+// An author's custom.go for the shared-default-response fixture: its NewError
+// echoes err.Error() with status 418, and records every error it is given,
+// so a probe can tell which errors reached it.
+
+var (
+	newErrorMu    sync.Mutex
+	newErrorCalls []string
+)
+
+// takeNewErrorCalls returns the errors NewError has received since the last
+// call, and forgets them.
+func takeNewErrorCalls() []string {
+	newErrorMu.Lock()
+	defer newErrorMu.Unlock()
+	calls := newErrorCalls
+	newErrorCalls = nil
+	return calls
+}
+
+type echoHandler struct{ *defaultHandler }
+
+func NewHandler() api.Handler { return echoHandler{&defaultHandler{}} }
+
+func ServerOptions() []api.ServerOption { return nil }
+
+// GenV1ItemsPost requires items:write: an admitted call answers 204.
+func (echoHandler) GenV1ItemsPost(context.Context, *api.Item) error { return nil }
+
+// GenV1ItemsPut also admits anonymous calls ({}): it answers 204 only when
+// it runs without claims, as an under-entitled token's call must.
+func (echoHandler) GenV1ItemsPut(ctx context.Context, _ *api.Item) error {
+	if _, ok := ctx.Value(UserContextKey).(jwt.MapClaims); ok {
+		return errors.New("ran with the claims of a token that satisfies no alternative")
+	}
+	return nil
+}
+
+func (echoHandler) NewError(_ context.Context, err error) *api.FailureStatusCode {
+	newErrorMu.Lock()
+	newErrorCalls = append(newErrorCalls, err.Error())
+	newErrorMu.Unlock()
+	return &api.FailureStatusCode{
+		StatusCode: 418,
+		Response:   api.Failure{Code: 418, Message: err.Error()},
+	}
+}

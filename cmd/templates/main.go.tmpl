@@ -31,7 +31,7 @@ import (
 )
 
 func main() {
-	srv, err := api.NewServer(NewHandler(){{if .Raw}}, NewRawHandler(){{end}}{{if .Security}}, NewSecurity(), serverOptions()...{{end}})
+	srv, err := api.NewServer({{if .NewErrorType}}securityErrorsFirst{NewHandler()}{{else}}NewHandler(){{end}}{{if .Raw}}, NewRawHandler(){{end}}{{if .Security}}, NewSecurity(), serverOptions()...{{end}})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -124,8 +124,10 @@ func envSeconds(name string, defSeconds, maxSeconds int) time.Duration {
 // handler, so the generated one always answers security errors: an
 // api.WithErrorHandler in ServerOptions() is replaced, and fngogen refuses to
 // generate over a custom.go that passes one. An author's handler for every
-// other error goes in NonSecurityErrorHandler. See kdex-tech/fngogen#21, #23
-// and #28.
+// other error goes in NonSecurityErrorHandler. When the spec's operations
+// share a default response, ogen answers security errors through
+// Handler.NewError instead, and securityErrorsFirst gives them the same
+// answers. See kdex-tech/fngogen#21, #23 and #28.
 func serverOptions() []api.ServerOption {
 	opts := append([]api.ServerOption{}, ServerOptions()...)
 	return append(opts, api.WithErrorHandler(SecurityErrorHandler))
@@ -138,24 +140,46 @@ func serverOptions() []api.ServerOption {
 // error.
 var NonSecurityErrorHandler ogenerrors.ErrorHandler
 
-// SecurityErrorHandler answers every security error: 403 when a valid token
-// satisfied none of the operation's security alternatives -- authenticated,
-// not permitted --, 503 with Retry-After while the host's JWKS hasn't loaded,
-// so no token can be verified, and a generic 401 for a missing or invalid
-// token. The host's denial contract tells 401 from 403, and clients answer a
-// 401 by re-authenticating. Any other error goes to NonSecurityErrorHandler,
-// else to ogen's default handler. See kdex-tech/fngogen#21 and #28.
+// SecurityErrorHandler answers every security error with securityAnswerFor's
+// answer. Any other error goes to NonSecurityErrorHandler, else to ogen's
+// default handler. See kdex-tech/fngogen#21 and #28.
 func SecurityErrorHandler(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) {
-	var unavailable *verifierUnavailableError
-	if errors.As(err, &unavailable) {
-		w.Header().Set("Retry-After", retryAfterSeconds(unavailable.retryAfter))
-		writeErrorMessage(w, http.StatusServiceUnavailable, "token verifier unavailable")
+	if answer, ok := securityAnswerFor(r.Context(), err); ok {
+		answer.write(w)
 		return
 	}
+	if NonSecurityErrorHandler != nil {
+		NonSecurityErrorHandler(ctx, w, r, err)
+		return
+	}
+	ogenerrors.DefaultErrorHandler(ctx, w, r, err)
+}
+
+// securityAnswer is the response to one security error: its status, its
+// generic message and, for a 503, its Retry-After.
+type securityAnswer struct {
+	status     int
+	message    string
+	retryAfter string
+}
+
+// securityAnswerFor classifies err, with ctx the request's context: ok is
+// false when err is not a security error. 403 when a valid token satisfied
+// none of the operation's security alternatives -- authenticated, not
+// permitted --, 503 with Retry-After while the host's JWKS hasn't loaded, so
+// no token can be verified, and a generic 401 for a missing or invalid token,
+// whose reason is logged. The host's denial contract tells 401 from 403, and
+// clients answer a 401 by re-authenticating. SecurityErrorHandler and
+// securityErrorsFirst both answer from it, so the two paths cannot disagree.
+// See kdex-tech/fngogen#21, #23 and #28.
+func securityAnswerFor(ctx context.Context, err error) (securityAnswer, bool) {
+	var unavailable *verifierUnavailableError
+	if errors.As(err, &unavailable) {
+		return securityAnswer{http.StatusServiceUnavailable, "token verifier unavailable", retryAfterSeconds(unavailable.retryAfter)}, true
+	}
 	if errors.Is(err, ogenerrors.ErrSecurityRequirementIsNotSatisfied) {
-		if o, ok := r.Context().Value(authOutcomeContextKey{}).(*authOutcome); ok && o.forbidden {
-			writeErrorMessage(w, http.StatusForbidden, "forbidden")
-			return
+		if o, ok := ctx.Value(authOutcomeContextKey{}).(*authOutcome); ok && o.forbidden {
+			return securityAnswer{status: http.StatusForbidden, message: "forbidden"}, true
 		}
 	}
 	// A refused token's 401 says only that: why verification failed is for
@@ -165,15 +189,84 @@ func SecurityErrorHandler(ctx context.Context, w http.ResponseWriter, r *http.Re
 		if !errors.Is(err, ogenerrors.ErrSecurityRequirementIsNotSatisfied) {
 			log.Printf("security: %s: %s", secErr.OperationName(), logSafe(secErr.Err.Error()))
 		}
-		writeErrorMessage(w, http.StatusUnauthorized, "unauthorized")
-		return
+		return securityAnswer{status: http.StatusUnauthorized, message: "unauthorized"}, true
 	}
-	if NonSecurityErrorHandler != nil {
-		NonSecurityErrorHandler(ctx, w, r, err)
-		return
-	}
-	ogenerrors.DefaultErrorHandler(ctx, w, r, err)
+	return securityAnswer{}, false
 }
+
+// write sends the answer: ogen's error body shape, with a fixed message.
+func (a securityAnswer) write(w http.ResponseWriter) {
+	if a.retryAfter != "" {
+		w.Header().Set("Retry-After", a.retryAfter)
+	}
+	writeErrorMessage(w, a.status, a.message)
+}
+{{if .NewErrorType}}
+// securityErrorsFirst is the author's handler, as main.go passes it to
+// api.NewServer. The spec's operations share a default response, so ogen
+// answers security errors through Handler.NewError instead of the server's
+// error handler, and an author's NewError would decide their status (0
+// answers 200) and body (err.Error() carries why a token was refused).
+// securityErrorsFirst's NewError answers every security error itself, exactly
+// as SecurityErrorHandler does, and passes every other error to the author's
+// NewError unchanged. See kdex-tech/fngogen#21, #23 and #28.
+type securityErrorsFirst struct {
+	api.Handler
+}
+
+// NewError writes a security error's answer through the request's
+// securityWriter -- the same bytes SecurityErrorHandler writes -- then seals
+// it, so the value it returns, which ogen encodes next, is discarded. That
+// value carries the same status, for ogen's metrics. Without a
+// securityWriter (a ServerConfig that replaced srv.Handler rather than
+// wrapping it), ogen sends that value: the right status, the zero
+// <Schema> as its body, and no Retry-After.
+func (h securityErrorsFirst) NewError(ctx context.Context, err error) *{{.NewErrorType}} {
+	answer, ok := securityAnswerFor(ctx, err)
+	if !ok {
+		return h.Handler.NewError(ctx, err)
+	}
+	if sw, found := ctx.Value(securityWriterContextKey{}).(*securityWriter); found {
+		answer.write(sw)
+		sw.sealed = true
+	}
+	return &{{.NewErrorType}}{StatusCode: answer.status}
+}
+
+// securityWriter is the response writer bindRequestPlaceholders gives every
+// request, for securityErrorsFirst: once sealed, it discards what is written
+// to it.
+type securityWriter struct {
+	http.ResponseWriter
+	sealed bool
+}
+
+type securityWriterContextKey struct{}
+
+func (w *securityWriter) WriteHeader(code int) {
+	if !w.sealed {
+		w.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (w *securityWriter) Write(b []byte) (int, error) {
+	if w.sealed {
+		return len(b), nil
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// Flush and Unwrap keep an event stream flushing through the wrapper.
+func (w *securityWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *securityWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+{{end}}
 
 // writeErrorMessage answers with ogen's error body shape, for a fixed message.
 func writeErrorMessage(w http.ResponseWriter, code int, message string) {
@@ -585,6 +678,12 @@ func bindRequestPlaceholders(srv *api.Server) http.Handler {
 			ctx := context.WithValue(r.Context(), bindingContextKey{}, b)
 			ctx = context.WithValue(ctx, routeKeyContextKey{}, r.Method+" "+route.PathPattern())
 			ctx = context.WithValue(ctx, authOutcomeContextKey{}, &authOutcome{})
+			{{- if .NewErrorType}}
+			// See securityErrorsFirst.
+			sw := &securityWriter{ResponseWriter: w}
+			ctx = context.WithValue(ctx, securityWriterContextKey{}, sw)
+			w = sw
+			{{- end}}
 			r = r.WithContext(ctx)
 		}
 		srv.ServeHTTP(w, r)
