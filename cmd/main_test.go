@@ -617,6 +617,80 @@ func TestGenerate_LargeNumbersBuild(t *testing.T) {
 	}
 }
 
+// TestGenerate_FreeFormSchemasBuild is kdex-tech/fngogen#31: ogen renders a
+// free-form schema ({}) as jx.Raw, and a date-time or uuid body as time.Time
+// or uuid.UUID, in the Handler signatures default.go's stubs copy. The stubs
+// must import those packages, or the function doesn't compile.
+func TestGenerate_FreeFormSchemasBuild(t *testing.T) {
+	generateFixture(t, "t49", "../../test-fixtures/openapi-spec-freeform.json")
+
+	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); !assert.NoError(t, err, string(out)) {
+		return
+	}
+}
+
+// TestGenerate_SharedDefaultResponseBuilds is kdex-tech/fngogen#31: a default
+// response shared by every operation makes ogen add "convenient errors", a
+// Handler.NewError(ctx, err) *<Schema>StatusCode. Its stub must return a
+// status-code value, not an error, and an unimplemented operation must still
+// answer 500 through it.
+func TestGenerate_SharedDefaultResponseBuilds(t *testing.T) {
+	generateFixture(t, "t50", "../../test-fixtures/openapi-spec-default-response.json")
+
+	if out, err := exec.Command("go", "build", "./...").CombinedOutput(); !assert.NoError(t, err, string(out)) {
+		return
+	}
+	probe := `package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"function/api"
+)
+
+func TestDefaultResponse(t *testing.T) {
+	srv, err := api.NewServer(NewHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	resp, err := http.Get(ts.URL + "/v1/items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Errorf("unimplemented operation: status %d, want 500", resp.StatusCode)
+	}
+}
+`
+	runProbe(t, "default_response", probe)
+}
+
+func Test_importName(t *testing.T) {
+	for path, want := range map[string]string{
+		"github.com/go-faster/jx":          "jx",
+		"github.com/google/uuid":           "uuid",
+		"net/http":                         "http",
+		"time":                             "time",
+		"github.com/golang-jwt/jwt/v5":     "jwt",
+		"gopkg.in/yaml.v3":                 "yaml",
+		"github.com/ogen-go/ogen/http":     "http",
+		"github.com/MicahParks/keyfunc/v2": "keyfunc",
+	} {
+		assert.Equal(t, want, importName(path), path)
+	}
+}
+
+func Test_valueStub(t *testing.T) {
+	assert.Equal(t, "&api.ErrorStatusCode{StatusCode: http.StatusInternalServerError}", valueStub("*api.ErrorStatusCode"))
+	assert.Equal(t, "new(api.Error)", valueStub("*api.Error"))
+	assert.Equal(t, "*new(api.Error)", valueStub("api.Error"))
+}
+
 // generatedFiles are the cmd/ files fngogen writes for an SSE spec: every file
 // that imports the ogen package.
 var generatedFiles = []string{"cmd/main.go", "cmd/default.go", "cmd/custom.go", "cmd/custom_raw.go"}

@@ -6,9 +6,9 @@ import (
 	"context"
 	"fmt"
 	"{{.APIImport}}"
-	{{if .Raw}}
-	"net/http"
-	{{end}}
+	{{range .StubImports}}
+	{{if .Name}}{{.Name}} {{end}}"{{.Path}}"
+	{{- end}}
 )
 
 type defaultHandler struct {}
@@ -20,6 +20,8 @@ author hasn't implemented yet must not leak them. See kdex-tech/fngogen#30. */}}
 {{define "stub"}}
 	{{- if .Method.ReturnsError}}
 	return fmt.Errorf("not implemented")
+	{{- else if .Method.Value}}
+	return {{.Method.Value}}
 	{{- else}}
 	var zero {{.Method.ResultType}}
 	return zero, fmt.Errorf("not implemented")

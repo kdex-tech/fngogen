@@ -1,0 +1,101 @@
+{
+  "components": {
+    "schemas": {
+      "Item": {
+        "properties": {
+          "data": {},
+          "id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "Free-form schemas ({}) and non-api types in handler signatures (kdex-tech/fngogen#31)",
+    "title": "KDex Host: freeform",
+    "version": "1.0.0"
+  },
+  "openapi": "3.0.0",
+  "paths": {
+    "/v1/blobs": {
+      "post": {
+        "operationId": "gen-v1-blobs-post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/v1/items": {
+      "put": {
+        "operationId": "gen-v1-items-put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Item"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Item"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        }
+      }
+    },
+    "/v1/timestamps": {
+      "post": {
+        "operationId": "gen-v1-timestamps-post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "format": "date-time",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "format": "uuid",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "OK"
+          }
+        }
+      }
+    }
+  }
+}

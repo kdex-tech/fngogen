@@ -12,6 +12,8 @@ import (
 	"go/token"
 	"io"
 	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"text/template"
 
@@ -36,6 +38,13 @@ type MethodData struct {
 	// binary response), for which `return nil, ...` does not compile
 	// (issue #10).
 	ResultType string
+	// Value is the stub's return expression for a method whose one result is
+	// not an error: ogen's NewError for a shared default response, which
+	// returns *<Schema>StatusCode (issue #31).
+	Value string
+	// packages are the local names of the packages the signature names,
+	// other than the api package.
+	packages []string
 }
 
 type TemplateData struct {
@@ -61,6 +70,19 @@ type TemplateData struct {
 	// presence of components.securitySchemes is not the test, because a
 	// prepared spec whose operations declare only {} keeps the schemes it had.
 	Security bool
+	// StubImports are the packages default.go's stubs need beyond context,
+	// fmt and the api package: those the Handler and RawHandler signatures
+	// name (jx.Raw for a free-form schema, time.Time, uuid.UUID,
+	// http.ResponseWriter, ...), and net/http for a NewError stub. See
+	// kdex-tech/fngogen#31.
+	StubImports []StubImport
+}
+
+// StubImport is one import of default.go: Name is set only when the ogen file
+// imports Path under an explicit name.
+type StubImport struct {
+	Name string
+	Path string
 }
 
 //go:embed templates/main.go.tmpl
@@ -112,6 +134,7 @@ func run(args []string) error {
 
 	methods := interfaceMethods(fset, node, "Handler")
 	rawMethods := interfaceMethods(fset, node, "RawHandler")
+	stubImports := signatureImports(node, append(append([]MethodData{}, methods...), rawMethods...))
 
 	// read the openapi spec for its security requirements and bindings
 	if _, err := os.Stat(*specPtr); err != nil {
@@ -146,6 +169,7 @@ func run(args []string) error {
 		Raw:                   len(rawMethods) > 0,
 		RawMethods:            rawMethods,
 		Security:              len(requirements) > 0,
+		StubImports:           stubImports,
 	}
 
 	if _, err := os.Stat(*targetPtr); err != nil {
@@ -202,6 +226,9 @@ func interfaceMethods(fset *token.FileSet, node *ast.File, name string) []Method
 				continue
 			}
 
+			// Before prefixType rewrites the field types in place: every
+			// selector there is a package the ogen file imports.
+			packages := selectorPackages(fType)
 			fullParams, names := parseParams(fset, fType.Params)
 			results := fieldTypes(fset, fType.Results)
 			md := MethodData{
@@ -209,9 +236,15 @@ func interfaceMethods(fset *token.FileSet, node *ast.File, name string) []Method
 				FullParams:   fullParams,
 				ParamNames:   strings.Join(names, ", "),
 				Returns:      stringifyFields(fset, fType.Results),
-				ReturnsError: len(results) == 1,
+				ReturnsError: len(results) == 1 && results[0] == "error",
+				packages:     packages,
 			}
-			if len(results) == 2 {
+			switch len(results) {
+			case 1:
+				if !md.ReturnsError {
+					md.Value = valueStub(results[0])
+				}
+			case 2:
 				md.ResultType = results[0]
 			}
 			methods = append(methods, md)
@@ -219,6 +252,89 @@ func interfaceMethods(fset *token.FileSet, node *ast.File, name string) []Method
 		return false
 	})
 	return methods
+}
+
+// valueStub is the return expression of a stub whose one result, of type
+// typ, is not an error. That is ogen's NewError for a shared default
+// response: a *<Schema>StatusCode gets status 500, so an operation the author
+// hasn't implemented still answers 500 through it; any other pointer gets a
+// new zero value, and any other type its zero value.
+func valueStub(typ string) string {
+	switch {
+	case strings.HasPrefix(typ, "*") && strings.HasSuffix(typ, "StatusCode"):
+		return "&" + typ[1:] + "{StatusCode: http.StatusInternalServerError}"
+	case strings.HasPrefix(typ, "*"):
+		return "new(" + typ[1:] + ")"
+	default:
+		return "*new(" + typ + ")"
+	}
+}
+
+// selectorPackages returns the local names of the packages a method signature
+// names through qualified identifiers, such as jx in jx.Raw.
+func selectorPackages(fType *ast.FuncType) []string {
+	var names []string
+	ast.Inspect(fType, func(n ast.Node) bool {
+		if sel, ok := n.(*ast.SelectorExpr); ok {
+			if id, ok := sel.X.(*ast.Ident); ok {
+				names = append(names, id.Name)
+			}
+			return false
+		}
+		return true
+	})
+	return names
+}
+
+// signatureImports returns the imports default.go needs for the stubs of
+// methods: each package their signatures name that the ogen file imports,
+// except context (always imported), and net/http for a NewError stub. They
+// are sorted by path, without duplicates.
+func signatureImports(node *ast.File, methods []MethodData) []StubImport {
+	byName := map[string]StubImport{}
+	for _, spec := range node.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		imp := StubImport{Path: path}
+		name := importName(path)
+		if spec.Name != nil {
+			imp.Name, name = spec.Name.Name, spec.Name.Name
+		}
+		byName[name] = imp
+	}
+	needed := map[string]StubImport{}
+	for _, m := range methods {
+		for _, name := range m.packages {
+			if imp, ok := byName[name]; ok && imp.Path != "context" {
+				needed[imp.Path] = imp
+			}
+		}
+		if strings.Contains(m.Value, "http.") {
+			needed["net/http"] = StubImport{Path: "net/http"}
+		}
+	}
+	imports := make([]StubImport, 0, len(needed))
+	for _, imp := range needed {
+		imports = append(imports, imp)
+	}
+	sort.Slice(imports, func(i, j int) bool { return imports[i].Path < imports[j].Path })
+	return imports
+}
+
+// importName is the package name an import path declares by convention: its
+// last element, without a /vN major-version suffix or a .vN suffix.
+func importName(path string) string {
+	parts := strings.Split(path, "/")
+	name := parts[len(parts)-1]
+	if len(parts) > 1 && len(name) > 1 && name[0] == 'v' && strings.Trim(name[1:], "0123456789") == "" {
+		name = parts[len(parts)-2]
+	}
+	if i := strings.Index(name, ".v"); i > 0 {
+		name = name[:i]
+	}
+	return name
 }
 
 func generateSourceFile(templateString string, templateData TemplateData, outputDir string, outputFileName string, overwrite bool) error {
