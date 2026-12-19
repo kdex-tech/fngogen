@@ -983,6 +983,46 @@ func TestBearerSub(t *testing.T) {
 	runProbe(t, "bearer_sub", probe)
 }
 
+// TestGenerate_StubLogsNoClaims is kdex-tech/fngogen#30: the default.go stub
+// of an operation the author hasn't implemented printed the caller's sub and
+// every claim on each call, with or without DEBUG. The probe calls one over
+// HTTP with a valid FAT carrying PII and checks that nothing of it is written.
+func TestGenerate_StubLogsNoClaims(t *testing.T) {
+	generateFixture(t, "t42", "../../test-fixtures/openapi-spec-bearer.json")
+
+	writeJWTProbeHelpers(t)
+	probe := `package main
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+func TestStubClaims(t *testing.T) {
+	priv := startTestJWKS(t)
+	base := startFunction(t)
+	token := mintTestJWT(t, priv, jwt.MapClaims{
+		"sub": "sub-pii-7f3a", "email": "pii-7f3a@example.test",
+		"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(time.Hour).Unix(),
+	})
+	req, err := http.NewRequest("PUT", base+"/v1/users/u1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	out := captureOutput(t, func() { assertAdmitted(t, req, true, "valid FAT") })
+	if strings.Contains(out, "pii-7f3a") {
+		t.Errorf("the stub wrote the caller's claims: %q", out)
+	}
+}
+`
+	runProbe(t, "stub_claims", probe)
+}
+
 // TestGenerate_BearerBindsRequirementPlaceholders is kdex-tech/fngogen#15: the
 // generated security must bind each {placeholder} in an operation's
 // requirements from the request -- the op's x-entitlement-binding chain, else
@@ -1449,9 +1489,12 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 
@@ -1518,6 +1561,31 @@ func startFunction(t *testing.T) string {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+// captureOutput runs fn with os.Stdout, os.Stderr and the log package
+// redirected, and returns everything written to them.
+func captureOutput(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = w, w
+	log.SetOutput(w)
+	done := make(chan string)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	defer func() {
+		os.Stdout, os.Stderr = stdout, stderr
+		log.SetOutput(os.Stderr)
+	}()
+	fn()
+	_ = w.Close()
+	return <-done
 }
 
 // assertAdmitted sends req and checks security's verdict. Admitted means the

@@ -9,23 +9,15 @@ import (
 	{{if .Raw}}
 	"net/http"
 	{{end}}
-
-	{{if .Security}}
-	"github.com/golang-jwt/jwt/v5"
-	{{end}}
 )
 
 type defaultHandler struct {}
 
 var _ api.Handler = (*defaultHandler)(nil)
 
+{{/* A stub logs nothing: the caller's claims are PII, and an operation its
+author hasn't implemented yet must not leak them. See kdex-tech/fngogen#30. */}}
 {{define "stub"}}
-	{{- if .Security}}
-	if userClaims, ok := ctx.Value(UserContextKey).(jwt.MapClaims); ok {
-		userId, _ := userClaims.GetSubject()
-		_, _ = fmt.Println("Executing function:", "{{.Method.Name}}", ", user id:", userId, ", all user claims:", userClaims)
-	}
-	{{end}}
 	{{- if .Method.ReturnsError}}
 	return fmt.Errorf("not implemented")
 	{{- else}}
@@ -36,7 +28,7 @@ var _ api.Handler = (*defaultHandler)(nil)
 
 {{range .Methods}}
 func (dh *defaultHandler) {{.Name}}({{.FullParams}}) {{.Returns}} {
-	{{- template "stub" (dict "Security" $.Security "Method" .)}}
+	{{- template "stub" (dict "Method" .)}}
 }
 {{end}}
 {{if .Raw}}
@@ -46,7 +38,7 @@ var _ api.RawHandler = (*defaultRawHandler)(nil)
 
 {{range .RawMethods}}
 func (dh *defaultRawHandler) {{.Name}}({{.FullParams}}) {{.Returns}} {
-	{{- template "stub" (dict "Security" $.Security "Method" .)}}
+	{{- template "stub" (dict "Method" .)}}
 }
 {{end}}
 {{end}}
