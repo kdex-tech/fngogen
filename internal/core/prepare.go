@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"bytes"
@@ -18,7 +18,7 @@ const rawResponseExtension = "x-ogen-raw-response"
 
 const eventStreamMediaType = "text/event-stream"
 
-// prepareSpec first marks every text/event-stream response media type with
+// PrepareSpec first marks every text/event-stream response media type with
 // x-ogen-raw-response: true, so a spec that declares server-sent events
 // generates a handler that can actually stream, then rewrites security to
 // what the function checks, under the one bearer scheme (see
@@ -38,8 +38,8 @@ const eventStreamMediaType = "text/event-stream"
 //
 // Delete this step once ogen ships typed SSE server encoding (#1742) whose
 // encoder flushes per event. See kdex-tech/fngogen#9.
-func prepareSpec(spec []byte) ([]byte, bool, error) {
-	doc, err := decodeSpec(spec)
+func PrepareSpec(spec []byte) ([]byte, bool, error) {
+	doc, err := DecodeSpec(spec)
 	if err != nil {
 		return nil, false, err
 	}
@@ -84,13 +84,26 @@ func prepareSpec(spec []byte) ([]byte, bool, error) {
 	return out, true, nil
 }
 
-// decodeSpec decodes an OpenAPI document for rewriting or reading, keeping
+// ReadSpec reads and decodes (see DecodeSpec) the OpenAPI document at path,
+// for Build.
+func ReadSpec(path string) (map[string]any, error) {
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	content, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return DecodeSpec(content)
+}
+
+// DecodeSpec decodes an OpenAPI document for rewriting or reading, keeping
 // every number as its json.Number literal. Decoded as float64, a number above
 // 2^53 is rounded and re-encodes changed: int64's maximum comes back as
 // 9223372036854776000, which ogen rejects as out of range, and a large enum
 // value silently becomes another. Like json.Unmarshal, it rejects trailing
 // data after the document.
-func decodeSpec(spec []byte) (map[string]any, error) {
+func DecodeSpec(spec []byte) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(spec))
 	dec.UseNumber()
 	var doc map[string]any
@@ -140,14 +153,14 @@ func isEventStream(mediaType string) bool {
 	return parsed == eventStreamMediaType
 }
 
-// prepareSpecFile applies prepareSpec to the spec at path, rewriting the file
-// only when something was marked.
-func prepareSpecFile(path string) error {
+// PrepareSpecFile applies PrepareSpec to the spec at path (`--prepare`),
+// rewriting the file only when something was marked.
+func PrepareSpecFile(path string) error {
 	spec, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	out, changed, err := prepareSpec(spec)
+	out, changed, err := PrepareSpec(spec)
 	if err != nil || !changed {
 		return err
 	}

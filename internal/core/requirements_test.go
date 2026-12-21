@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"encoding/json"
@@ -98,11 +98,11 @@ func TestOperationRequirements_AuthenticatedOnly(t *testing.T) {
 }
 
 func TestOperationRequirements_PreparedEqualsUnprepared(t *testing.T) {
-	raw, err := os.ReadFile("../test-fixtures/openapi-spec-oauth2.json")
+	raw, err := os.ReadFile("../../test-fixtures/openapi-spec-oauth2.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	prepared, _, err := prepareSpec(raw)
+	prepared, _, err := PrepareSpec(raw)
 	if err != nil {
 		t.Fatal(err)
 	}

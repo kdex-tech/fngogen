@@ -1,4 +1,4 @@
-package main
+package golang
 
 import (
 	"testing"
@@ -13,7 +13,7 @@ func TestValidateAPIImport(t *testing.T) {
 		"example.com/svc/v2/head/api",
 		"gopkg.in/x.v1/api",
 	} {
-		assert.NoError(t, validateAPIImport(ok), ok)
+		assert.NoError(t, ValidateAPIImport(ok), ok)
 	}
 	for _, bad := range []string{
 		"",
@@ -28,6 +28,6 @@ func TestValidateAPIImport(t *testing.T) {
 		`function/api"; panic("x")//`, // would splice code into the generated import
 		"function/api\nfoo",
 	} {
-		assert.Error(t, validateAPIImport(bad), "%q", bad)
+		assert.Error(t, ValidateAPIImport(bad), "%q", bad)
 	}
 }

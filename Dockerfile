@@ -59,8 +59,11 @@ RUN set -eux; \
     chmod -R 0777 /tmp/.cache /tmp/go; \
     test -x "/usr/local/bin/ogen-${OGEN_VERSION}"
 
-# Copy the go source
+# Copy the go source: the command, the language-neutral core and backends,
+# and the templates they render.
 COPY cmd/ cmd/
+COPY internal/ internal/
+COPY templates/ templates/
 
 # Build
 # the GOARCH has no default value to allow the binary to be built according to the host where the command

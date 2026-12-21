@@ -3,7 +3,6 @@ package main
 import (
 	"embed"
 	"fmt"
-	"go/ast"
 	"go/scanner"
 	"go/token"
 	"os"
@@ -20,8 +19,9 @@ import (
 
 // The test harness shared by the generator's tests, and the unit tests of
 // main.go. The tests that generate a function and probe it are split by
-// concern: codegen_test.go, security_probe_test.go, entrypoint_test.go and
-// docker_test.go.
+// concern: codegen_test.go, security_probe_test.go, entrypoint_test.go,
+// docker_test.go and golden_test.go. The core's and the Go backend's own unit
+// tests are in internal/core and internal/backend/golang.
 
 // TestMain removes the ogen binary ogenBinary built, so the run leaves no
 // state behind.
@@ -237,108 +237,6 @@ func TestProbeSources(t *testing.T) {
 		assert.Len(t, probeTestName.FindAllStringSubmatch(src, -1), 1, e.Name())
 	}
 	assert.NotZero(t, probes)
-}
-
-func Test_generateSourceFile(t *testing.T) {
-	err := generateSourceFile("{{.Name}}", TemplateData{}, "/invalid/path/that/does/not/exist", "out.go", true)
-	if err == nil {
-		t.Error("Expected error writing to invalid path")
-		t.Log("BUG: Expected write to fail but it succeeded")
-	}
-
-	// Test template execution failure
-	err = generateSourceFile("{{.InvalidMethod}}", TemplateData{}, ".", "out.go", true)
-	if err == nil {
-		t.Error("Expected error trying to execute invalid template")
-	}
-}
-
-func Test_prefixType(t *testing.T) {
-	// Test basic prefixing
-	p := prefixType(&ast.Ident{Name: "context"}, "api")
-	if _, ok := p.(*ast.Ident); !ok {
-		t.Error("Expected Ident for context")
-	}
-
-	p2 := prefixType(&ast.Ident{Name: "MyType"}, "api")
-	if sel, ok := p2.(*ast.SelectorExpr); !ok {
-		t.Error("Expected SelectorExpr for MyType")
-	} else if sel.X.(*ast.Ident).Name != "api" {
-		t.Error("Expected X to be api")
-	}
-
-	// Make sure we test the case where we can't parse or fallthrough default
-	p3 := prefixType(&ast.StarExpr{X: &ast.Ident{Name: "int"}}, "api")
-	if star, ok := p3.(*ast.StarExpr); !ok {
-		t.Error("Expected StarExpr")
-	} else {
-		if _, ok := star.X.(*ast.Ident); !ok {
-			t.Error("Expected X to remain Ident int")
-		}
-	}
-
-	// Test array type
-	p4 := prefixType(&ast.ArrayType{Elt: &ast.Ident{Name: "User"}}, "api")
-	if arr, ok := p4.(*ast.ArrayType); !ok {
-		t.Error("Expected ArrayType")
-	} else if sel, ok := arr.Elt.(*ast.SelectorExpr); !ok || sel.X.(*ast.Ident).Name != "api" {
-		t.Error("Expected element to be api.User")
-	}
-
-	// Test selector expr leaves it alone
-	p5 := prefixType(&ast.SelectorExpr{X: &ast.Ident{Name: "foo"}, Sel: &ast.Ident{Name: "bar"}}, "api")
-	if _, ok := p5.(*ast.SelectorExpr); !ok {
-		t.Error("Expected SelectorExpr to remain SelectorExpr")
-	}
-}
-
-func Test_parseParamsAndStringifyFields(t *testing.T) {
-	// Cover the nil inputs
-	full, names := parseParams(token.NewFileSet(), nil)
-	if full != "" || names != nil {
-		t.Error("Expected empty results from nil field list")
-	}
-
-	str := stringifyFields(token.NewFileSet(), nil)
-	if str != "" {
-		t.Error("Expected empty result from nil field list")
-	}
-}
-
-func Test_importName(t *testing.T) {
-	for path, want := range map[string]string{
-		"github.com/go-faster/jx":          "jx",
-		"github.com/google/uuid":           "uuid",
-		"net/http":                         "http",
-		"time":                             "time",
-		"github.com/golang-jwt/jwt/v5":     "jwt",
-		"gopkg.in/yaml.v3":                 "yaml",
-		"github.com/ogen-go/ogen/http":     "http",
-		"github.com/MicahParks/keyfunc/v2": "keyfunc",
-	} {
-		assert.Equal(t, want, importName(path), path)
-	}
-}
-
-func Test_valueStub(t *testing.T) {
-	assert.Equal(t, "&api.ErrorStatusCode{StatusCode: http.StatusInternalServerError}", valueStub("*api.ErrorStatusCode"))
-	assert.Equal(t, "new(api.Error)", valueStub("*api.Error"))
-	assert.Equal(t, "*new(api.Error)", valueStub("api.Error"))
-}
-
-func Test_newErrorType(t *testing.T) {
-	got, err := newErrorType([]MethodData{{Name: "GetItem", Returns: "(*api.Item, error)"}, {Name: "NewError", Returns: "*api.FailureStatusCode"}})
-	require.NoError(t, err)
-	assert.Equal(t, "api.FailureStatusCode", got)
-
-	got, err = newErrorType([]MethodData{{Name: "GetItem", Returns: "(*api.Item, error)"}})
-	require.NoError(t, err)
-	assert.Empty(t, got)
-
-	for _, returns := range []string{"*api.Failure", "api.FailureStatusCode", "*api.FailureStatusCodeWithHeaders"} {
-		_, err = newErrorType([]MethodData{{Name: "NewError", Returns: returns}})
-		assert.ErrorContains(t, err, "NewError returns "+returns, returns)
-	}
 }
 
 func TestRun_RejectsInvalidAPIImport(t *testing.T) {

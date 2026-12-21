@@ -1,9 +1,7 @@
-package main
+package core
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -120,7 +118,7 @@ func TestUnionAlternative(t *testing.T) {
 
 func TestPrepareSpec_BearerOnlyCanonicalIsUnchanged(t *testing.T) {
 	spec := []byte(`{"components":{"securitySchemes":` + canonicalSchemes + `},"paths":{"/x":{"get":{"security":[{"bearer":["a"]}]}}}}`)
-	out, changed, err := prepareSpec(spec)
+	out, changed, err := PrepareSpec(spec)
 	if err != nil || changed || string(out) != string(spec) {
 		t.Errorf("changed=%v err=%v out=%s", changed, err, out)
 	}
@@ -128,7 +126,7 @@ func TestPrepareSpec_BearerOnlyCanonicalIsUnchanged(t *testing.T) {
 
 func TestPrepareSpec_RewritesSecurity(t *testing.T) {
 	spec := []byte(`{"paths":{"/x":{"get":{"security":[{"oauth2":["a"]}]}}}}`)
-	out, changed, err := prepareSpec(spec)
+	out, changed, err := PrepareSpec(spec)
 	if err != nil || !changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
 	}
@@ -163,23 +161,9 @@ func TestBearerOnlySecurity_RejectsMalformed(t *testing.T) {
 }
 
 func TestPrepareSpec_RejectsMalformedSecurity(t *testing.T) {
-	_, _, err := prepareSpec([]byte(`{"paths":{"/x":{"get":{"security":[{"oauth2":"users:write"}]}}}}`))
+	_, _, err := PrepareSpec([]byte(`{"paths":{"/x":{"get":{"security":[{"oauth2":"users:write"}]}}}}`))
 	if err == nil || !strings.Contains(err.Error(), "GET /x") {
 		t.Errorf("err = %v, want an error naming GET /x", err)
-	}
-}
-
-func TestRun_RejectsMalformedSecurity(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "openapi-spec.json")
-	spec := []byte(`{"paths":{"/x":{"get":{"security":[{"oauth2":[123]}]}}}}`)
-	if err := os.WriteFile(path, spec, 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := run([]string{"--prepare", "--spec", path}); err == nil {
-		t.Error("run --prepare accepted a malformed security requirement")
-	}
-	if out, _ := os.ReadFile(path); string(out) != string(spec) {
-		t.Errorf("spec rewritten: %s", out)
 	}
 }
 
@@ -195,7 +179,7 @@ var unseenPathShapes = map[string]string{
 // into would keep its declared schemes; generation must fail naming the shape.
 func TestPrepareSpec_RejectsUnseenPathShapes(t *testing.T) {
 	for shape, item := range unseenPathShapes {
-		_, _, err := prepareSpec([]byte(`{"paths":{"/x":` + item + `}}`))
+		_, _, err := PrepareSpec([]byte(`{"paths":{"/x":` + item + `}}`))
 		if err == nil || !strings.Contains(err.Error(), shape) || !strings.Contains(err.Error(), "/x") {
 			t.Errorf("%s: err = %v, want an error naming %q and /x", shape, err, shape)
 		}
@@ -256,7 +240,7 @@ func TestPrepareSpec_SchemeRules(t *testing.T) {
 			if tc.top != "" {
 				spec += `,"security":` + tc.top
 			}
-			_, _, err := prepareSpec([]byte(spec + `}`))
+			_, _, err := PrepareSpec([]byte(spec + `}`))
 			if err == nil {
 				t.Fatalf("no error for top %s op %s", tc.top, tc.op)
 			}
@@ -302,32 +286,12 @@ func TestSchemeRules_CheckOrder(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spec := `{"paths":{"/v1/x/{id}":{"put":{"security":` + tc.op + `}}}}`
-			if _, _, err := prepareSpec([]byte(spec)); err == nil || err.Error() != tc.want {
+			if _, _, err := PrepareSpec([]byte(spec)); err == nil || err.Error() != tc.want {
 				t.Errorf("--prepare: err = %v\nwant %s", err, tc.want)
 			}
 			if _, err := operationRequirements(mustDoc(t, spec)); err == nil || err.Error() != tc.want {
 				t.Errorf("requirement table: err = %v\nwant %s", err, tc.want)
 			}
 		})
-	}
-}
-
-// TestRun_RefusesOIDCFixture: run --prepare fails on the openIdConnect
-// fixture, naming the scheme, and leaves the spec as it was.
-func TestRun_RefusesOIDCFixture(t *testing.T) {
-	spec, err := os.ReadFile(filepath.Join(fixturesDir, "openapi-spec-openIdConnect.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(t.TempDir(), "openapi-spec.json")
-	if err := os.WriteFile(path, spec, 0644); err != nil {
-		t.Fatal(err)
-	}
-	err = run([]string{"--prepare", "--spec", path})
-	if err == nil || !strings.Contains(err.Error(), `GET /v1/users/{id} security[0]: scheme "openIdConnect" is not supported`) {
-		t.Errorf("err = %v, want the openIdConnect refusal", err)
-	}
-	if out, _ := os.ReadFile(path); string(out) != string(spec) {
-		t.Errorf("spec rewritten: %s", out)
 	}
 }
