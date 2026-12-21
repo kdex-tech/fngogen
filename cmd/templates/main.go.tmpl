@@ -181,13 +181,12 @@ func securityAnswerFor(ctx context.Context, err error) (securityAnswer, bool) {
 	if errors.As(err, &unavailable) {
 		return securityAnswer{http.StatusServiceUnavailable, "token verifier unavailable", retryAfterSeconds(unavailable.retryAfter)}, true
 	}
-	if errors.Is(err, errFunctionGrantMissing) {
+	// A valid token the security handler refused: it lacks the function
+	// grant, or satisfied none of the operation's alternatives.
+	o, _ := ctx.Value(authOutcomeContextKey{}).(*authOutcome)
+	notSatisfied := errors.Is(err, ogenerrors.ErrSecurityRequirementIsNotSatisfied) && o != nil && o.forbidden
+	if errors.Is(err, errFunctionGrantMissing) || notSatisfied {
 		return securityAnswer{status: http.StatusForbidden, message: "forbidden"}, true
-	}
-	if errors.Is(err, ogenerrors.ErrSecurityRequirementIsNotSatisfied) {
-		if o, ok := ctx.Value(authOutcomeContextKey{}).(*authOutcome); ok && o.forbidden {
-			return securityAnswer{status: http.StatusForbidden, message: "forbidden"}, true
-		}
 	}
 	// A refused token's 401 says only that: why verification failed is for
 	// the function's log, not the client. See kdex-tech/fngogen#23.
@@ -382,6 +381,12 @@ func NewSecurity() *security {
 		issuer: issuer,
 		leeway: envSeconds("CLOCK_SKEW_SECONDS", clockSkewDefault, clockSkewMax),
 		requirements: map[string][]entitlements.ParsedRequirements{},
+	}
+	// The library refuses a basePath it can't name the grant by (one with a
+	// ':'); every token holding entitlements would then be refused, so say so
+	// now, as for a missing FUNCTION_BASEPATH. See holdsFunctionGrant.
+	if _, err := s.checkFunctionGrant(entitlements.ParsedEntitlements{}); err != nil {
+		log.Fatalf("FUNCTION_BASEPATH environment variable %q cannot name the function grant: %v", basePath, err)
 	}
 	for route, alts := range operationRequirements {
 		for _, alt := range alts {
@@ -813,10 +818,8 @@ func bindRequestPlaceholders(srv *api.Server) http.Handler {
 	})
 }
 
-// placeholderRoutes are the routes of operationRequirements one of whose
-// requirement strings may hold a {placeholder}: the only ones whose requests
-// bindRequestPlaceholders binds. BindRequirements leaves every other route's
-// requirements as they are, whatever the binding.
+// placeholderRoutes are the routes bindRequestPlaceholders binds; fngogen's
+// placeholderRoutes (cmd/requirements.go) says which and why.
 var placeholderRoutes = map[string]struct{}{
 {{- range .PlaceholderRoutes}}
 	{{printf "%q" .}}: {},
@@ -1079,13 +1082,22 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 // mints require too. It is the gate's own call, without the operation's
 // requirements, which authorize checks after it, so the library matches the
 // grant: functions:read, functions:*:read and functions:<basePath>:all hold
-// it too. The library refuses a basePath containing ':' with an error, which
-// the gate answers as a denial; so does this. A token without a held
-// entitlement holds no grant: the gate's anonymous set doesn't apply here,
-// and such a token satisfies only {} anyway. See kdex-tech/fngogen#34.
+// it too. The library refuses a basePath containing ':' with an error;
+// NewSecurity refuses to start on such a basePath (see checkFunctionGrant).
+// A token without a held entitlement holds no grant: the gate's anonymous set
+// doesn't apply here, and such a token satisfies only {} anyway. See
+// kdex-tech/fngogen#34.
 func (s *security) holdsFunctionGrant(ent entitlements.ParsedEntitlements) bool {
-	ok, err := s.checker.VerifyResourceParsedEntitlements("functions", s.basePath, ent, entitlements.ParsedRequirements{})
+	ok, err := s.checkFunctionGrant(ent)
 	return err == nil && ok
+}
+
+// checkFunctionGrant is holdsFunctionGrant's library call, with its error:
+// NewSecurity calls it once with nothing held, so a FUNCTION_BASEPATH the
+// library can't name the grant by stops the function at startup instead of
+// refusing every token.
+func (s *security) checkFunctionGrant(ent entitlements.ParsedEntitlements) (bool, error) {
+	return s.checker.VerifyResourceParsedEntitlements("functions", s.basePath, ent, entitlements.ParsedRequirements{})
 }
 
 // debugClaims renders a token's claims for DEBUG output: every claim's name,
@@ -1141,22 +1153,20 @@ func bindFailure(err error) string {
 // parseToStringArray does (kdex-host-manager internal/auth/context.go), so the
 // function holds what the gate checked: a string is ONE entitlement, trimmed
 // and never split on whitespace, and each element of an array is trimmed. A
-// missing claim, JSON null (a nil slice marshals so) or a blank string holds
-// nothing, which satisfies only {} (see authorize). Any
-// other shape -- an array with a non-string element, a number, an object -- is
-// an invalid token: an error, refused outright, never a skip that could fall
-// through to an empty alternative. Where the gate is lenient with those, the
-// function is stricter on purpose. kdex-fnnodejsgen's src/emit/auth.ts must
-// parse the claim identically.
+// blank string is one empty entitlement, as at the gate: the caller is not
+// anonymous, holds no grant, and is refused even on {} (see authorize). A
+// missing claim or JSON null (a nil slice marshals so) holds nothing, which
+// satisfies only {}. Any other shape -- an array with a non-string element, a
+// number, an object -- is an invalid token: an error, refused outright, never
+// a skip that could fall through to an empty alternative. Where the gate is
+// lenient with those, the function is stricter on purpose.
+// kdex-fnnodejsgen's src/emit/auth.ts must parse the claim identically.
 func entitlementsClaim(claims jwt.MapClaims) ([]string, error) {
 	switch v := claims["entitlements"].(type) {
 	case nil:
 		return nil, nil
 	case string:
-		if e := strings.TrimSpace(v); e != "" {
-			return []string{e}, nil
-		}
-		return nil, nil
+		return []string{strings.TrimSpace(v)}, nil
 	case []any:
 		held := make([]string, 0, len(v))
 		for i, e := range v {

@@ -26,10 +26,12 @@ Each change, and what to do about it. The sections below give the details.
 ## After 0.8.0: the function grant (#34)
 
 - A secured operation now also requires the FAT's `entitlements` to hold the function grant, `functions:<basePath>:read`, besides one of its alternatives. It is the grant host-manager's gate requires on every request to the function, whatever the HTTP method.
-- `<basePath>` is the KDexFunction's `spec.api.basePath`, which host-manager passes to the function as `FUNCTION_BASEPATH`. A secured function refuses to start without it, as it does without `AUDIENCE`.
+- `<basePath>` is the KDexFunction's `spec.api.basePath`, which host-manager passes to the function as `FUNCTION_BASEPATH`. A secured function refuses to start without it, as it does without `AUDIENCE`, or with a value the entitlements library can't name the grant by (one containing `:`).
+- The function reads `FUNCTION_BASEPATH` at startup, so a change to `spec.api.basePath` takes effect in the function at its next redeploy; until then the gate, which reads the live value, and the function may disagree on the grant.
 - The grant is matched as the gate matches it, so `functions:read`, `functions:*:read` and `functions:<basePath>:all` hold it too. `functions:<basePath>:write` does not.
 - It is checked once per request, before the alternatives. A valid token holding entitlements but not the grant gets 403 on every operation, including one with `{}`, as at the gate.
 - A token holding no entitlement (the claim absent, `null` or `[]`) is the gate's anonymous caller: the gate let it through on the host's anonymous entitlements, which the function doesn't have. It still satisfies only `{}`, as before, so it is admitted as anonymous there and refused (403) elsewhere.
+- A blank string claim (`"  "`) is one empty entitlement, as the gate reads it: not anonymous, and not the grant, so it gets 403 on every operation, including one with `{}` (and so on `[{}, {bearer: []}]` too). Host-minted FATs carry an array, so only a hand-made token has this shape.
 - A call with no token is never checked for it: `{}` and `security: []` stay anonymous. The proxy sends anonymous callers no FAT.
 - **Not a breaking change** for any FAT host-manager v0.40.4 or later mints:
   - Proxied calls: the gate refuses a caller who holds any entitlement but not the grant, so every FAT that carries entitlements holds it. A FAT for a caller holding no entitlement carries none, and satisfies only `{}`, as before.
@@ -96,7 +98,7 @@ A function's spec also tells the proxy which credentials to admit. Each scheme n
 |---|---|---|---|
 | `CLOCK_SKEW_SECONDS` | 30 | 0 to 300 | logged, default used |
 | `SHUTDOWN_GRACE_SECONDS` | 20 | 0 to 300 | logged, default used |
-| `FUNCTION_BASEPATH` (#34, set by host-manager) | none: required by a secured function | the function's `spec.api.basePath` | empty: the function exits at startup |
+| `FUNCTION_BASEPATH` (#34, set by host-manager) | none: required by a secured function | the function's `spec.api.basePath` | empty, or containing `:`: the function exits at startup |
 
 ### Your own error handler (#21)
 

@@ -28,6 +28,9 @@ func TestScopelessBearer(t *testing.T) {
 	// A string claim is one entitlement, trimmed (see bearer_alternatives_probe).
 	grantString := signTestJWT(t, priv, jwt.MapClaims{"entitlements": " " + functionGrant + " ", "exp": exp})
 	notGrant := signTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"x"}, "exp": exp})
+	// A blank string claim is one empty entitlement, as at the gate: held,
+	// so not anonymous, but not the function grant.
+	blank := signTestJWT(t, priv, jwt.MapClaims{"entitlements": "  ", "exp": exp})
 	for _, tc := range []struct {
 		name, path, token string
 		status            int
@@ -42,6 +45,8 @@ func TestScopelessBearer(t *testing.T) {
 		// kdex-tech/fngogen#34: holding an entitlement is not enough without
 		// the function grant.
 		{"[{bearer: []}], one entitlement but not the function grant", "/v1/roles/r1", notGrant, http.StatusForbidden, ""},
+		{"[{bearer: []}], blank string claim", "/v1/roles/r1", blank, http.StatusForbidden, ""},
+		{"[{}, {bearer: []}], blank string claim", "/v1/users/u1", blank, http.StatusForbidden, ""},
 		{"[{}, {bearer: []}], no token", "/v1/users/u1", "", http.StatusInternalServerError, "claims=false verified=false"},
 		{"[{}, {bearer: []}], no entitlements claim", "/v1/users/u1", none, http.StatusInternalServerError, "claims=false verified=true sub=alice"},
 		{"[{}, {bearer: []}], empty entitlements", "/v1/users/u1", empty, http.StatusInternalServerError, "claims=false verified=true sub=alice"},

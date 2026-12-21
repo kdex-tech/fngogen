@@ -304,6 +304,9 @@ func TestGenerate_FunctionGrant(t *testing.T) {
 	t.Run("FUNCTION_BASEPATH required", func(t *testing.T) {
 		runProbeFile(t, "function_grant_env")
 	})
+	t.Run("FUNCTION_BASEPATH must name a grant", func(t *testing.T) {
+		runProbeFile(t, "function_grant_basepath")
+	})
 }
 
 // TestGenerate_ScopelessBearerMatchesGate is kdex-tech/fngogen#25 (quad 2):

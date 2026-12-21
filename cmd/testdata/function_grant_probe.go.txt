@@ -53,6 +53,10 @@ func TestFunctionGrant(t *testing.T) {
 		{"{}: null entitlements stays anonymous", "PUT", "/v1/users/u1", signTestJWT(t, priv, jwt.MapClaims{"entitlements": nil, "exp": exp}), http.StatusInternalServerError, "claims=false verified=true"},
 		{"{}: empty entitlements stays anonymous", "PUT", "/v1/users/u1", holding(), http.StatusInternalServerError, "claims=false verified=true"},
 		{"no {}: empty entitlements", "PUT", "/v1/roles/analysts", holding(), http.StatusForbidden, ""},
+		// A blank string claim is one empty entitlement, as the gate's
+		// parseToStringArray reads it: not anonymous, and not the grant.
+		{"{}: blank string entitlements", "PUT", "/v1/users/u1", signTestJWT(t, priv, jwt.MapClaims{"entitlements": "  ", "exp": exp}), http.StatusForbidden, ""},
+		{"no {}: blank string entitlements", "PUT", "/v1/roles/analysts", signTestJWT(t, priv, jwt.MapClaims{"entitlements": "  ", "exp": exp}), http.StatusForbidden, ""},
 		{"{}: alternative and the grant", "PUT", "/v1/users/u1", holding("a", functionGrant), http.StatusInternalServerError, "claims=true verified=true"},
 		// GET /v1/health: security: [], no token verified.
 		{"security: []: no token", "GET", "/v1/health", "", http.StatusInternalServerError, ""},

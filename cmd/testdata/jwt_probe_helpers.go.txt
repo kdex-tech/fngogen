@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -51,20 +52,18 @@ const (
 // holding any entitlement only if they hold the function grant, so a
 // non-empty []string `entitlements` claim gets functionGrant added. A token
 // holding no entitlement, or a claim of any other shape, is signed as given.
-// signTestJWT signs the claims exactly as given.
 func mintTestJWT(t *testing.T, priv *ecdsa.PrivateKey, extra jwt.MapClaims) string {
 	t.Helper()
 	if held, ok := extra["entitlements"].([]string); ok && len(held) > 0 {
-		withGrant := jwt.MapClaims{}
-		for k, v := range extra {
-			withGrant[k] = v
-		}
+		withGrant := maps.Clone(extra)
 		withGrant["entitlements"] = append(append([]string{}, held...), functionGrant)
 		extra = withGrant
 	}
 	return signTestJWT(t, priv, extra)
 }
 
+// signTestJWT signs the claims exactly as given, over a valid sub, aud, iss
+// and iat, which extra may override.
 func signTestJWT(t *testing.T, priv *ecdsa.PrivateKey, extra jwt.MapClaims) string {
 	t.Helper()
 	claims := jwt.MapClaims{

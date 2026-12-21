@@ -1,0 +1,31 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// TestFunctionBasePathInvalid is kdex-tech/fngogen#34: a FUNCTION_BASEPATH
+// the entitlements library can't name the function grant by (a ':' in it)
+// would refuse every token holding entitlements, so NewSecurity asks the
+// library once and refuses to start, naming why, as it does without
+// FUNCTION_BASEPATH. It runs in a child process, because the refusal is
+// log.Fatal.
+func TestFunctionBasePathInvalid(t *testing.T) {
+	if os.Getenv("FUNCTION_GRANT_CHILD") == "1" {
+		NewSecurity()
+		return
+	}
+	startTestJWKS(t)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFunctionBasePathInvalid$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "FUNCTION_GRANT_CHILD=1", "FUNCTION_BASEPATH=/v1/a:b")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("NewSecurity started with an invalid FUNCTION_BASEPATH:\n%s", out)
+	}
+	if !strings.Contains(string(out), `FUNCTION_BASEPATH environment variable "/v1/a:b" cannot name the function grant`) {
+		t.Errorf("exit %v without naming the invalid FUNCTION_BASEPATH:\n%s", err, out)
+	}
+}
