@@ -1,0 +1,153 @@
+{
+  "fixture": "conformance/fixtures/openapi-spec-security-shapes.json",
+  "about": "Top-level security is [{bearer: [top]}]; every operation answers 204. GET /v1/inherited declares none (inherits it); /v1/open is security: []; /v1/anonymous is [{}]; /v1/optional is [{}, {bearer: [b]}]; /v1/override is [{bearer: [c]}]. How an operation's security shape decides whether a token is verified at all.",
+  "cases": [
+    {
+      "id": "shapes-inherited-no-token-401",
+      "pins": "An operation without security inherits the top-level requirement: no token is 401 (#18).",
+      "request": {"method": "GET", "path": "/v1/inherited"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "shapes-inherited-top-204",
+      "pins": "The inherited requirement admits a token holding it (#18).",
+      "token": {"claims": {"entitlements": ["top", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/inherited"},
+      "expect": {"status": 204, "identity": {"entitled": true, "verified": true}}
+    },
+    {
+      "id": "shapes-inherited-other-403",
+      "pins": "The inherited requirement refuses a token holding another operation's (#18, #21).",
+      "token": {"claims": {"entitlements": ["c", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/inherited"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "shapes-inherited-without-grant-403",
+      "pins": "The inherited requirement held without the function grant is 403 (#34).",
+      "token": {"claims": {"entitlements": ["top"]}},
+      "request": {"method": "GET", "path": "/v1/inherited"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "shapes-override-own-204",
+      "pins": "An operation's own security replaces the top-level one (#18).",
+      "token": {"claims": {"entitlements": ["c", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/override"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "shapes-override-top-403",
+      "pins": "The replaced top-level requirement no longer admits (#18).",
+      "token": {"claims": {"entitlements": ["top", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/override"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "shapes-open-no-token-204",
+      "pins": "security: [] overrides the top-level requirement: no token is served (#18).",
+      "request": {"method": "GET", "path": "/v1/open"},
+      "expect": {"status": 204, "identity": {"entitled": false, "verified": false}}
+    },
+    {
+      "id": "shapes-open-invalid-token-204",
+      "pins": "security: [] verifies no token: even one that would fail verification is ignored (#18).",
+      "token": {"key": "other", "claims": {"entitlements": ["top", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/open"},
+      "expect": {"status": 204, "identity": {"entitled": false, "verified": false}}
+    },
+    {
+      "id": "shapes-open-without-grant-204",
+      "pins": "security: []: a token lacking the grant is served, never checked (#34).",
+      "token": {"claims": {"entitlements": ["x"]}},
+      "request": {"method": "GET", "path": "/v1/open"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "shapes-anonymous-no-token-204",
+      "pins": "[{}] alone is anonymous: no token is served (#18).",
+      "request": {"method": "GET", "path": "/v1/anonymous"},
+      "expect": {"status": 204, "identity": {"entitled": false, "verified": false}}
+    },
+    {
+      "id": "shapes-anonymous-invalid-token-204",
+      "pins": "[{}] alone has no alternative to check a token against, so, like security: [], it verifies none: a bad token is ignored (#18).",
+      "token": {"key": "other", "claims": {"entitlements": ["top", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/anonymous"},
+      "expect": {"status": 204, "identity": {"entitled": false, "verified": false}}
+    },
+    {
+      "id": "shapes-anonymous-without-grant-204",
+      "pins": "[{}] alone verifies no token, so the function grant is not checked there, as on security: []; the gate checks it (#34).",
+      "token": {"claims": {"entitlements": ["x"]}},
+      "request": {"method": "GET", "path": "/v1/anonymous"},
+      "expect": {"status": 204, "identity": {"entitled": false, "verified": false}}
+    },
+    {
+      "id": "shapes-optional-no-token-204",
+      "pins": "[{}, {bearer: [b]}]: no token is anonymous (#18).",
+      "request": {"method": "GET", "path": "/v1/optional"},
+      "expect": {"status": 204, "identity": {"entitled": false, "verified": false}}
+    },
+    {
+      "id": "shapes-optional-entitled-204",
+      "pins": "[{}, {bearer: [b]}]: b and the grant are entitled (#18, #25).",
+      "token": {"claims": {"entitlements": ["b", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/optional"},
+      "expect": {"status": 204, "identity": {"entitled": true, "verified": true}}
+    },
+    {
+      "id": "shapes-optional-invalid-token-401",
+      "pins": "[{}, {bearer: [b]}] verifies a presented token: a bad one is 401, unlike on [{}] alone (#18).",
+      "token": {"key": "other", "claims": {"entitlements": ["b", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/optional"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "shapes-optional-without-grant-403",
+      "pins": "[{}, {bearer: [b]}]: entitlements without the grant are 403 despite {} (#34).",
+      "token": {"claims": {"entitlements": ["x"]}},
+      "request": {"method": "GET", "path": "/v1/optional"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "shapes-optional-no-entitlements-204",
+      "pins": "[{}, {bearer: [b]}]: a token holding nothing is admitted through {}, verified (#25, #34).",
+      "token": {},
+      "request": {"method": "GET", "path": "/v1/optional"},
+      "expect": {"status": 204, "identity": {"entitled": false, "verified": true}}
+    },
+    {
+      "id": "shapes-jwks-down-inherited-503",
+      "pins": "While the JWKS hasn't loaded, a token on an inherited requirement is 503 (#28).",
+      "server": {"jwks": "down"},
+      "token": {"claims": {"entitlements": ["top", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/inherited"},
+      "expect": {"status": 503}
+    },
+    {
+      "id": "shapes-jwks-down-open-204",
+      "pins": "While the JWKS hasn't loaded, a token on security: [] is served: nothing to verify (#28).",
+      "server": {"jwks": "down"},
+      "token": {"claims": {"entitlements": ["top", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/open"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "shapes-jwks-down-anonymous-204",
+      "pins": "While the JWKS hasn't loaded, a token on [{}] alone is served: nothing to verify (#28).",
+      "server": {"jwks": "down"},
+      "token": {"claims": {"entitlements": ["top", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/anonymous"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "shapes-jwks-down-optional-503",
+      "pins": "While the JWKS hasn't loaded, a token on [{}, {bearer: [b]}] is 503, not anonymous (#28).",
+      "server": {"jwks": "down"},
+      "token": {"claims": {"entitlements": ["b", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/optional"},
+      "expect": {"status": 503}
+    }
+  ]
+}

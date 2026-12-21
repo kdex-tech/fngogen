@@ -1,0 +1,27 @@
+{
+  "fixture": "test-fixtures/openapi-spec.json",
+  "about": "PUT /v1/users/{id} declares no security, and neither does the spec (200). An unsecured function verifies no token and needs no JWKS.",
+  "cases": [
+    {
+      "id": "unsecured-no-token-200",
+      "pins": "Security absent everywhere: no token is served.",
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "unsecured-invalid-token-200",
+      "pins": "Security absent everywhere: a presented token is never verified, so a bad one is ignored.",
+      "token": {"key": "other", "claims": {"entitlements": ["x"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "unsecured-jwks-down-token-200",
+      "pins": "An unsecured function does not depend on the JWKS: a token is served while it is down (#28).",
+      "server": {"jwks": "down"},
+      "token": {"claims": {"entitlements": ["x"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    }
+  ]
+}

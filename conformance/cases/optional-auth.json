@@ -1,0 +1,295 @@
+{
+  "fixture": "test-fixtures/openapi-spec-optional-auth.json",
+  "about": "GET /v1/health is security: [] (204); PUT /v1/users/{id} is [{}, {bearer: [a]}] (200); PUT /v1/roles/{key} is [{bearer: [roles:{key}:update]}, {bearer: [z]}] (200). Optional auth ({}), the function grant (#34) on every shape, and what the handler is told about the caller.",
+  "cases": [
+    {
+      "id": "optional-no-token-200",
+      "pins": "{}: no token is admitted as anonymous: neither entitled nor verified (#18, #25).",
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": false, "verified": false}}
+    },
+    {
+      "id": "optional-satisfies-nothing-falls-through-200",
+      "pins": "{}: a valid token with the grant satisfying no other alternative falls through to anonymous, verified but not entitled, never 403 (#18, #21, #25).",
+      "token": {"claims": {"entitlements": ["x", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": false, "verified": true}}
+    },
+    {
+      "id": "optional-satisfies-alternative-200",
+      "pins": "{}: a token satisfying the alternative is entitled (#18, #25).",
+      "token": {"claims": {"entitlements": ["a", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": true, "verified": true}}
+    },
+    {
+      "id": "optional-no-claim-anonymous-200",
+      "pins": "{}: a valid token without an entitlements claim is the gate's anonymous caller: admitted, verified, not entitled (#25, #34).",
+      "token": {},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": false, "verified": true}}
+    },
+    {
+      "id": "optional-null-claim-anonymous-200",
+      "pins": "{}: entitlements: null stays anonymous (#25, #34).",
+      "token": {"claims": {"entitlements": null}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": false, "verified": true}}
+    },
+    {
+      "id": "optional-empty-array-anonymous-200",
+      "pins": "{}: entitlements: [] stays anonymous (#34).",
+      "token": {"claims": {"entitlements": []}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": false, "verified": true}}
+    },
+    {
+      "id": "optional-bad-signature-401",
+      "pins": "{}: a token that fails verification is refused, never downgraded to anonymous (#18).",
+      "token": {"key": "other", "claims": {"entitlements": ["a", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "optional-expired-401",
+      "pins": "{}: an expired token is refused (#18, #21).",
+      "token": {"claims": {"entitlements": ["a", "$grant"], "exp": "-1h"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "optional-empty-sub-401",
+      "pins": "{}: an empty sub is refused, not skipped to anonymous (#32).",
+      "token": {"claims": {"entitlements": ["a", "$grant"], "sub": ""}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "optional-non-string-element-401",
+      "pins": "{}: an entitlements array with a non-string element is an invalid token, refused, never skipped to anonymous (#18).",
+      "token": {"claims": {"entitlements": ["a", 1]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "optional-number-claim-401",
+      "pins": "{}: a number entitlements claim is refused (#18).",
+      "token": {"claims": {"entitlements": 1}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "optional-object-claim-401",
+      "pins": "{}: an object entitlements claim is refused (#18).",
+      "token": {"claims": {"entitlements": {"a": true}}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "optional-bool-claim-401",
+      "pins": "{}: a boolean entitlements claim is refused (#18).",
+      "token": {"claims": {"entitlements": true}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "required-second-alternative-200",
+      "pins": "No {}: the second alternative admits (#18).",
+      "token": {"claims": {"entitlements": ["z", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 200, "identity": {"entitled": true, "verified": true}}
+    },
+    {
+      "id": "required-bound-first-alternative-200",
+      "pins": "No {}: the bound first alternative admits (#15, #18).",
+      "token": {"claims": {"entitlements": ["roles:analysts:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "required-empty-array-403",
+      "pins": "No {}: a token holding nothing is 403 (#21, #25).",
+      "token": {"claims": {"entitlements": []}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "required-lacks-permission-403",
+      "pins": "No {}: a valid token with the grant lacking every alternative is 403 (#21).",
+      "token": {"claims": {"entitlements": ["x", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "required-no-token-401",
+      "pins": "No {}: no token is 401 (#21).",
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "grant-required-alternative-without-grant-403",
+      "pins": "No {}: an alternative held without the function grant is 403 (#34).",
+      "token": {"claims": {"entitlements": ["z"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "grant-required-bound-alternative-without-grant-403",
+      "pins": "No {}: a bound alternative held without the grant is 403 (#34).",
+      "token": {"claims": {"entitlements": ["roles:analysts:update"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "grant-required-grant-alone-403",
+      "pins": "No {}: the grant alone satisfies no alternative: 403 (#34).",
+      "token": {"claims": {"entitlements": ["$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "grant-required-other-functions-grant-403",
+      "pins": "Another function's grant is not this one's (#34).",
+      "token": {"claims": {"entitlements": ["z", "functions:/v1/other:read"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "grant-required-basepath-prefix-grant-403",
+      "pins": "A grant for a prefix of the basePath is not this function's (#34).",
+      "token": {"claims": {"entitlements": ["z", "functions:/v1:read"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "grant-required-write-verb-403",
+      "pins": "functions:<basePath>:write is not the gate's read grant, whatever the HTTP method (#34).",
+      "token": {"claims": {"entitlements": ["z", "functions:$basePath:write"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "grant-required-all-covers-read-200",
+      "pins": "functions:<basePath>:all holds the grant (#34).",
+      "token": {"claims": {"entitlements": ["z", "functions:$basePath:all"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "grant-required-short-form-wildcard-200",
+      "pins": "functions:read holds the grant (#34).",
+      "token": {"claims": {"entitlements": ["z", "functions:read"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "grant-required-explicit-wildcard-200",
+      "pins": "functions:*:read holds the grant (#34).",
+      "token": {"claims": {"entitlements": ["z", "functions:*:read"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "grant-optional-alternative-without-grant-403",
+      "pins": "{}: a verified token with entitlements but not the grant is 403, even though {} admits anonymous callers, as at the gate (#34).",
+      "token": {"claims": {"entitlements": ["a"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "grant-optional-other-entitlement-without-grant-403",
+      "pins": "{}: any held entitlement without the grant is 403 (#34).",
+      "token": {"claims": {"entitlements": ["x"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "grant-optional-blank-string-403",
+      "pins": "{}: a blank string claim is one empty entitlement, not anonymous and not the grant: 403 (#34).",
+      "token": {"claims": {"entitlements": "  "}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "grant-required-blank-string-403",
+      "pins": "No {}: a blank string claim is 403 (#34).",
+      "token": {"claims": {"entitlements": "  "}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "open-no-token-204",
+      "pins": "security: []: no token is served (#18).",
+      "request": {"method": "GET", "path": "/v1/health"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "open-token-without-grant-204",
+      "pins": "security: []: a token is never verified, so lacking the grant does not matter (#34).",
+      "token": {"claims": {"entitlements": ["a"]}},
+      "request": {"method": "GET", "path": "/v1/health"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "anonymous-entitlements-ignored-optional-200",
+      "pins": "ANONYMOUS_ENTITLEMENTS is not read: a token holding nothing is not entitled on [{}, {bearer: [a]}] (#25).",
+      "server": {"env": {"ANONYMOUS_ENTITLEMENTS": "a z"}},
+      "token": {},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": false, "verified": true}}
+    },
+    {
+      "id": "anonymous-entitlements-ignored-required-403",
+      "pins": "ANONYMOUS_ENTITLEMENTS is not read: a token holding nothing is 403 where z would admit (#25).",
+      "server": {"env": {"ANONYMOUS_ENTITLEMENTS": "a z"}},
+      "token": {},
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "jwks-down-optional-no-token-200",
+      "pins": "While the JWKS hasn't loaded, a call with no token is still served on {} (#28).",
+      "server": {"jwks": "down"},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": false, "verified": false}}
+    },
+    {
+      "id": "jwks-down-open-no-token-204",
+      "pins": "While the JWKS hasn't loaded, security: [] is served (#28).",
+      "server": {"jwks": "down"},
+      "request": {"method": "GET", "path": "/v1/health"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "jwks-down-open-token-204",
+      "pins": "While the JWKS hasn't loaded, security: [] verifies no token, so one presented there is served, not 503 (#28).",
+      "server": {"jwks": "down"},
+      "token": {"claims": {"entitlements": ["a", "$grant"]}},
+      "request": {"method": "GET", "path": "/v1/health"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "jwks-down-optional-token-503",
+      "pins": "While the JWKS hasn't loaded, a token on {} is 503, never verify-skipped or downgraded to anonymous (#28).",
+      "server": {"jwks": "down"},
+      "token": {"claims": {"entitlements": ["a", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 503}
+    },
+    {
+      "id": "jwks-down-required-token-503",
+      "pins": "While the JWKS hasn't loaded, a token on an operation without {} is 503 (#28).",
+      "server": {"jwks": "down"},
+      "token": {"claims": {"entitlements": ["a", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 503}
+    },
+    {
+      "id": "jwks-down-required-no-token-401",
+      "pins": "While the JWKS hasn't loaded, no token on an operation without {} is 401 (#28).",
+      "server": {"jwks": "down"},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 401}
+    }
+  ]
+}

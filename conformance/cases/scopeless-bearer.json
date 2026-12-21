@@ -1,0 +1,95 @@
+{
+  "fixture": "test-fixtures/openapi-spec-scopeless-bearer.json",
+  "about": "GET /v1/health is security: [] (204); PUT /v1/users/{id} is [{}, {bearer: []}] (200); PUT /v1/roles/{key} is [{bearer: []}] (200). A scopeless {bearer: []} asks for a valid token holding at least one entitlement, as at the gate (#25).",
+  "cases": [
+    {
+      "id": "scopeless-no-token-401",
+      "pins": "[{bearer: []}]: no token is 401 (#25).",
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "scopeless-no-claim-403",
+      "pins": "[{bearer: []}]: a token without an entitlements claim holds none: 403 (#25).",
+      "token": {},
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "scopeless-empty-array-403",
+      "pins": "[{bearer: []}]: entitlements: [] is 403 (#25).",
+      "token": {"claims": {"entitlements": []}},
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "scopeless-null-claim-403",
+      "pins": "[{bearer: []}]: entitlements: null is 403 (#25).",
+      "token": {"claims": {"entitlements": null}},
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "scopeless-one-entitlement-200",
+      "pins": "[{bearer: []}]: one entitlement and the grant admit (#25, #34).",
+      "token": {"claims": {"entitlements": ["x", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 200, "identity": {"entitled": true, "verified": true}}
+    },
+    {
+      "id": "scopeless-padded-string-grant-200",
+      "pins": "[{bearer: []}]: a padded string claim holding the grant is one trimmed entitlement, the grant: admitted (#25, #34).",
+      "token": {"claims": {"entitlements": " functions:$basePath:read "}},
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "scopeless-entitlement-without-grant-403",
+      "pins": "[{bearer: []}]: holding an entitlement is not enough without the function grant (#34).",
+      "token": {"claims": {"entitlements": ["x"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "scopeless-blank-string-403",
+      "pins": "[{bearer: []}]: a blank string claim is one empty entitlement, not the grant: 403 (#34).",
+      "token": {"claims": {"entitlements": "  "}},
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "scopeless-optional-blank-string-403",
+      "pins": "[{}, {bearer: []}]: a blank string claim is 403, even with {} (#34).",
+      "token": {"claims": {"entitlements": "  "}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "scopeless-optional-no-token-200",
+      "pins": "[{}, {bearer: []}]: no token is anonymous (#25).",
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": false, "verified": false}}
+    },
+    {
+      "id": "scopeless-optional-no-claim-200",
+      "pins": "[{}, {bearer: []}]: a token holding none is admitted through {}, signed in but not entitled (#25).",
+      "token": {},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": false, "verified": true}}
+    },
+    {
+      "id": "scopeless-optional-empty-array-200",
+      "pins": "[{}, {bearer: []}]: entitlements: [] is admitted through {}, not entitled (#25).",
+      "token": {"claims": {"entitlements": []}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": false, "verified": true}}
+    },
+    {
+      "id": "scopeless-optional-one-entitlement-200",
+      "pins": "[{}, {bearer: []}]: one entitlement and the grant are entitled (#25).",
+      "token": {"claims": {"entitlements": ["x", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": true, "verified": true}}
+    }
+  ]
+}

@@ -135,6 +135,10 @@ A function's spec also tells the proxy which credentials to admit. Each scheme n
 - A generation that fails `go vet` or doesn't build fails the codegen Job.
 - `.env` is sourced with `. ./.env`. It can no longer lower the entitlements version floor.
 
+## Conformance suite
+
+The security behaviour above is pinned over HTTP by the conformance suite in `conformance/`, which `make test` runs (`make conformance` runs it alone). Every language backend must pass the same cases. [conformance.md](conformance.md) says how to run it, how a case is written, and how a backend adds its driver.
+
 ## Known limits
 
 - **A revoked key stays trusted while the host is unreachable.** Once the JWKS has loaded, the function keeps the last keys when a refresh fails. A key the host revoked is trusted until a refresh succeeds.

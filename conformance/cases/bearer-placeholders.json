@@ -1,0 +1,156 @@
+{
+  "fixture": "test-fixtures/openapi-spec-bearer-placeholders.json",
+  "about": "Every operation answers 204. PUT /v1/roles/{key} is [{bearer: [roles:{key}:update]}]; PUT /v1/roles/{key}/members/{id} is [{bearer: [roles:{key}:update, users:{id}:update_roles]}]; POST /v1/stores is [{bearer: [stores:{store}:write]}] with x-entitlement-binding store from header X-Store-Id, then query store; PUT /v1/vaults/{vault} is [{bearer: [vaults:{vault}:update]}] with a malformed binding (a body source). Placeholder binding: each {placeholder} is bound from the request before verifying, as the host gate binds it (#15).",
+  "cases": [
+    {
+      "id": "placeholder-per-instance-grant-204",
+      "pins": "{key} is bound from the path: roles:analysts:update admits /v1/roles/analysts (#15).",
+      "token": {"claims": {"entitlements": ["roles:analysts:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 204, "identity": {"entitled": true, "verified": true}}
+    },
+    {
+      "id": "placeholder-other-instance-403",
+      "pins": "Another instance's grant does not admit (#15).",
+      "token": {"claims": {"entitlements": ["roles:engineers:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "placeholder-wildcard-grant-204",
+      "pins": "A held wildcard admits any bound instance (#15).",
+      "token": {"claims": {"entitlements": ["roles:*:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "placeholder-literal-grant-403",
+      "pins": "Holding the literal roles:{key}:update does not satisfy the bound requirement (#15).",
+      "token": {"claims": {"entitlements": ["roles:{key}:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "placeholder-percent-encoded-segment-204",
+      "pins": "A percent-encoded path segment is bound decoded: a%20b is \"a b\" (#15).",
+      "token": {"claims": {"entitlements": ["roles:a b:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/a%20b"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "placeholder-two-placeholders-204",
+      "pins": "Two placeholders in one alternative are both bound (#15).",
+      "token": {"claims": {"entitlements": ["roles:analysts:update", "users:u1:update_roles", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts/members/u1"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "placeholder-two-placeholders-wrong-second-403",
+      "pins": "Two placeholders: a wrong second instance refuses (#15).",
+      "token": {"claims": {"entitlements": ["roles:analysts:update", "users:u2:update_roles", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/analysts/members/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "placeholder-declared-header-source-204",
+      "pins": "x-entitlement-binding binds {store} from the declared header (#15).",
+      "token": {"claims": {"entitlements": ["stores:vs1:write", "$grant"]}},
+      "request": {"method": "POST", "path": "/v1/stores", "headers": {"X-Store-Id": "vs1"}},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "placeholder-declared-query-fallback-204",
+      "pins": "x-entitlement-binding falls back to the declared query parameter (#15).",
+      "token": {"claims": {"entitlements": ["stores:vs1:write", "$grant"]}},
+      "request": {"method": "POST", "path": "/v1/stores?store=vs1"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "placeholder-header-outranks-query-403",
+      "pins": "The first source of the chain wins: the header outranks the query (#15).",
+      "token": {"claims": {"entitlements": ["stores:vs1:write", "$grant"]}},
+      "request": {"method": "POST", "path": "/v1/stores?store=vs1", "headers": {"X-Store-Id": "vs2"}},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "placeholder-unbound-fails-closed-403",
+      "pins": "A placeholder that binds to nothing fails closed, even for a held wildcard (#15).",
+      "token": {"claims": {"entitlements": ["stores:*:write", "$grant"]}},
+      "request": {"method": "POST", "path": "/v1/stores"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "placeholder-wildcard-value-refused-403",
+      "pins": "A bound value of * is refused, not matched as a wildcard (#15).",
+      "token": {"claims": {"entitlements": ["stores:*:write", "$grant"]}},
+      "request": {"method": "POST", "path": "/v1/stores", "headers": {"X-Store-Id": "*"}},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "placeholder-padded-value-is-another-instance-403",
+      "pins": "The handler gets the raw value, so the raw value is checked: \"vs1 \" is not vs1 (#15).",
+      "token": {"claims": {"entitlements": ["stores:vs1:write", "$grant"]}},
+      "request": {"method": "POST", "path": "/v1/stores?store=vs1%20"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "placeholder-padded-value-own-grant-204",
+      "pins": "A padded value is admitted by its own grant (#15).",
+      "token": {"claims": {"entitlements": ["stores:vs1 :write", "$grant"]}},
+      "request": {"method": "POST", "path": "/v1/stores?store=vs1%20"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "placeholder-double-encoded-decoded-once-204",
+      "pins": "Each path segment is decoded exactly once, as the host gate does (host-manager#230): a%2525 is a%25 (#15).",
+      "token": {"claims": {"entitlements": ["roles:a%25:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/a%2525"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "placeholder-double-encoded-not-twice-403",
+      "pins": "A double-encoded percent is not decoded twice: a%2525 is not a% (#15).",
+      "token": {"claims": {"entitlements": ["roles:a%:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/a%2525"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "placeholder-encoded-slash-stays-in-segment-204",
+      "pins": "An encoded slash stays in its segment: a%2Fb is \"a/b\" (#15).",
+      "token": {"claims": {"entitlements": ["roles:a/b:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/a%2Fb"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "placeholder-malformed-binding-no-path-fallback-403",
+      "pins": "A malformed x-entitlement-binding binds nothing: the same-named path parameter must not stand in for the declared source (#15).",
+      "token": {"claims": {"entitlements": ["vaults:v1:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/vaults/v1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "placeholder-debug-admitted-no-pii-204",
+      "pins": "With DEBUG=true, an admitted call whose path value carries the PII marker logs no claim or request value (#26).",
+      "server": {"env": {"DEBUG": "true"}},
+      "token": {"claims": {"entitlements": ["roles:pii-9c1e:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/pii-9c1e"},
+      "expect": {"status": 204}
+    },
+    {
+      "id": "placeholder-debug-satisfies-none-no-pii-403",
+      "pins": "With DEBUG=true, a refused call logs no claim or request value (#26).",
+      "server": {"env": {"DEBUG": "true"}},
+      "token": {"claims": {"entitlements": ["roles:pii-other:update", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/pii-9c1e"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "placeholder-debug-invalid-bound-value-no-pii-403",
+      "pins": "With DEBUG=true, a bound value the binding refuses is not logged (#26).",
+      "server": {"env": {"DEBUG": "true"}},
+      "token": {"claims": {"entitlements": ["stores:*:write", "$grant"]}},
+      "request": {"method": "POST", "path": "/v1/stores", "headers": {"X-Store-Id": "pii-9c1e:x"}},
+      "expect": {"status": 403}
+    }
+  ]
+}

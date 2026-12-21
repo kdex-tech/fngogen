@@ -1,0 +1,90 @@
+{
+  "fixture": "test-fixtures/openapi-spec-bearer-alternatives.json",
+  "about": "PUT /v1/users/{id} is [{bearer: [a]}, {bearer: [b, c]}] and answers 200: security alternatives are an OR of requirement sets, and the shapes the entitlements claim can take.",
+  "cases": [
+    {
+      "id": "alternatives-first-200",
+      "pins": "The first alternative alone admits (#18).",
+      "token": {"claims": {"entitlements": ["a", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": true, "verified": true}}
+    },
+    {
+      "id": "alternatives-second-200",
+      "pins": "The second alternative alone admits: alternatives are not merged into one AND list, as ogen merges them (#18).",
+      "token": {"claims": {"entitlements": ["b", "c", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "alternatives-part-of-second-403",
+      "pins": "Part of an alternative satisfies nothing: 403 (#18, #21).",
+      "token": {"claims": {"entitlements": ["b", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "alternatives-empty-array-403",
+      "pins": "entitlements: [] holds nothing: 403 (#25).",
+      "token": {"claims": {"entitlements": []}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "alternatives-no-claim-403",
+      "pins": "No entitlements claim holds nothing: 403 (#25).",
+      "token": {},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "alternatives-null-claim-403",
+      "pins": "entitlements: null (a nil slice marshalled) is an empty list: 403 (#25).",
+      "token": {"claims": {"entitlements": null}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "alternatives-string-claim-403",
+      "pins": "A string claim is ONE entitlement, as the gate's parseToStringArray reads it, so \"a\" cannot also hold the grant: 403 (#25, #34).",
+      "token": {"claims": {"entitlements": "a"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "alternatives-padded-string-claim-403",
+      "pins": "A padded string claim is one trimmed entitlement, without the grant: 403 (#25, #34).",
+      "token": {"claims": {"entitlements": " a "}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "alternatives-whitespace-joined-string-403",
+      "pins": "A whitespace-joined string is one value, never split: \"b c\" is not b and c (#25).",
+      "token": {"claims": {"entitlements": "b c"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "alternatives-whitespace-joined-string-with-grant-403",
+      "pins": "A string joining a and the grant is one value: neither is held (#25, #34).",
+      "token": {"claims": {"entitlements": "a functions:$basePath:read"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "alternatives-blank-string-claim-403",
+      "pins": "A blank string claim is one empty entitlement: not anonymous, not the grant: 403 (#34).",
+      "token": {"claims": {"entitlements": "  "}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "alternatives-padded-element-200",
+      "pins": "Each array element is trimmed: \" a \" holds a (#25).",
+      "token": {"claims": {"entitlements": [" a ", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    }
+  ]
+}

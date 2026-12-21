@@ -1,0 +1,454 @@
+{
+  "fixture": "test-fixtures/openapi-spec-bearer.json",
+  "about": "PUT /v1/users/{id} is [{bearer: [foo, bar]}] and answers 200. Token validity, 401 against 403, leeway, the JWKS lifecycle and key hardening, on the one operation.",
+  "cases": [
+    {
+      "id": "bearer-holds-requirement-200",
+      "pins": "A valid FAT holding the alternative and the function grant is admitted (#18, #34).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": true, "verified": true}}
+    },
+    {
+      "id": "bearer-no-token-401",
+      "pins": "No token on an operation without {} is 401 (#21).",
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-garbage-token-401",
+      "pins": "A credential that is not a JWT is 401 (#21).",
+      "token": {"raw": "not-a-jwt-at-all"},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-bad-signature-401",
+      "pins": "A token signed by a key the JWKS does not serve is 401 (#21).",
+      "token": {"key": "other", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-expired-401",
+      "pins": "An expired token is 401, with the generic body (#21, #23).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-1h"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401, "bodyExcludes": ["expired", "invalid token"]}
+    },
+    {
+      "id": "bearer-wrong-audience-401",
+      "pins": "A token addressed to another audience is 401.",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "aud": "https://other.example.test"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-wrong-issuer-401",
+      "pins": "A token from another issuer is 401.",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "iss": "https://other.example.test"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-malformed-entitlements-401",
+      "pins": "An entitlements claim that is a number is an invalid token, 401, never a skip (#18).",
+      "token": {"claims": {"entitlements": 1}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-lacks-requirement-403",
+      "pins": "A valid token holding the grant but not the whole alternative is 403 (#21).",
+      "token": {"claims": {"entitlements": ["foo", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "bearer-no-entitlements-claim-403",
+      "pins": "A valid token without an entitlements claim satisfies only {}: 403 here (#21, #25).",
+      "token": {},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "bearer-exp-missing-401",
+      "pins": "exp is required: a token without it is refused (401), not skipped (#13).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}, "omit": ["exp"]},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-exp-zero-401",
+      "pins": "exp: 0 is no expiry, refused (401) (#13).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": 0}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-sub-empty-401",
+      "pins": "An empty sub is no principal: refused (401), never skipped (#32).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "sub": ""}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-sub-blank-401",
+      "pins": "A whitespace-only sub is refused (401) (#32).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "sub": " \t "}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-sub-number-401",
+      "pins": "A non-string sub is refused (401) (#32).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "sub": 42}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "bearer-sub-missing-401",
+      "pins": "A token without sub is refused (401) (#32).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}, "omit": ["sub"]},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "leeway-exp-inside-200",
+      "pins": "exp 20s past is inside the default 30s CLOCK_SKEW_SECONDS leeway (#29).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-20s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "leeway-exp-beyond-401",
+      "pins": "exp 60s past is beyond the default leeway (#29).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-60s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "leeway-nbf-inside-200",
+      "pins": "nbf 20s ahead is inside the leeway (#29).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "nbf": "+20s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "leeway-nbf-beyond-401",
+      "pins": "nbf 60s ahead is beyond the leeway (#29).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "nbf": "+60s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "leeway-iat-inside-200",
+      "pins": "iat 20s ahead is inside the leeway (#29).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "iat": "+20s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "leeway-iat-beyond-401",
+      "pins": "iat 60s ahead, in the future beyond the leeway, is refused (#29).",
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "iat": "+60s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "leeway-skew-5-exp-20s-401",
+      "pins": "CLOCK_SKEW_SECONDS=5 narrows the leeway: exp 20s past is refused (#29).",
+      "server": {"env": {"CLOCK_SKEW_SECONDS": "5"}},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-20s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "leeway-skew-5-exp-2s-200",
+      "pins": "CLOCK_SKEW_SECONDS=5: exp 2s past is inside it (#29).",
+      "server": {"env": {"CLOCK_SKEW_SECONDS": "5"}},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-2s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "leeway-skew-overflow-falls-back-401",
+      "pins": "CLOCK_SKEW_SECONDS=9223372036 (which overflowed into a 292-year leeway) falls back to 30s: exp 1h past is refused (#29).",
+      "server": {"env": {"CLOCK_SKEW_SECONDS": "9223372036"}},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-1h"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "leeway-skew-overflow-default-applies-200",
+      "pins": "CLOCK_SKEW_SECONDS=9223372037 falls back to 30s, so exp 20s past is admitted (#29).",
+      "server": {"env": {"CLOCK_SKEW_SECONDS": "9223372037"}},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-20s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "leeway-skew-301-falls-back-401",
+      "pins": "CLOCK_SKEW_SECONDS above 300 falls back to 30s: exp 200s past is refused (#29).",
+      "server": {"env": {"CLOCK_SKEW_SECONDS": "301"}},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-200s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "leeway-skew-300-accepted-200",
+      "pins": "CLOCK_SKEW_SECONDS=300, the maximum, applies: exp 200s past is admitted (#29).",
+      "server": {"env": {"CLOCK_SKEW_SECONDS": "300"}},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-200s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "leeway-skew-negative-falls-back-200",
+      "pins": "A negative CLOCK_SKEW_SECONDS falls back to 30s: exp 20s past is admitted (#29).",
+      "server": {"env": {"CLOCK_SKEW_SECONDS": "-5"}},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-20s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "leeway-skew-unparsable-falls-back-401",
+      "pins": "An unparsable CLOCK_SKEW_SECONDS (5m) falls back to 30s: exp 200s past is refused (#29).",
+      "server": {"env": {"CLOCK_SKEW_SECONDS": "5m"}},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-200s"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "hardening-es256-key-declares-es256-200",
+      "pins": "An ES256 token verifies with an EC key declaring ES256 (#23).",
+      "server": {"jwks": "hardening"},
+      "token": {"kid": "es", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "hardening-es256-key-declares-no-alg-200",
+      "pins": "An EC P-256 key declaring no alg implies ES256 (#23).",
+      "server": {"jwks": "hardening"},
+      "token": {"kid": "noalg", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "hardening-hs256-oct-key-401",
+      "pins": "An HS256 token is refused even when the JWKS carries an oct key declaring HS256 (#23).",
+      "server": {"jwks": "hardening"},
+      "token": {"key": "hmac", "kid": "hs", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "hardening-hs256-oct-key-no-alg-401",
+      "pins": "An HS256 token is refused with an oct key declaring no alg (#23).",
+      "server": {"jwks": "hardening"},
+      "token": {"key": "hmac", "kid": "hsnoalg", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "hardening-alg-none-401",
+      "pins": "alg none is refused (#23).",
+      "server": {"jwks": "hardening"},
+      "token": {"key": "none", "kid": "es", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "hardening-expired-body-generic-401",
+      "pins": "A refused token's 401 does not say why (#23).",
+      "server": {"jwks": "hardening"},
+      "token": {"kid": "es", "claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-1h"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401, "bodyExcludes": ["expired", "invalid token"]}
+    },
+    {
+      "id": "jwks-down-token-503",
+      "pins": "While the JWKS is unreachable, a call presenting a token is 503 with Retry-After, and the function still starts (#28).",
+      "server": {"jwks": "down"},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 503}
+    },
+    {
+      "id": "jwks-down-no-token-401",
+      "pins": "While the JWKS is unreachable, no token is still 401, not 503: nothing to verify (#28).",
+      "server": {"jwks": "down"},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "jwks-oversized-503",
+      "pins": "A JWKS over 1 MiB is a failed fetch: 503 (#28).",
+      "server": {"jwks": "oversized"},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 503}
+    },
+    {
+      "id": "jwks-empty-at-startup-503",
+      "pins": "A JWKS with no key at startup is not loaded: 503 (#23, #28).",
+      "server": {"jwks": "empty"},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 503}
+    },
+    {
+      "id": "jwks-no-keys-member-at-startup-503",
+      "pins": "A JWKS without a keys member at startup is not loaded: 503 (#23, #28).",
+      "server": {"jwks": "no-keys"},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 503}
+    },
+    {
+      "id": "jwks-oct-only-at-startup-503",
+      "pins": "A JWKS whose every key is dropped (an oct key) at startup is not loaded: 503 (#23, #28).",
+      "server": {"jwks": "oct-only"},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 503}
+    },
+    {
+      "id": "jwks-comes-up",
+      "pins": "Once the unreachable JWKS comes up, a background retry loads it and the same token is admitted (#28).",
+      "server": {"jwks": "down"},
+      "steps": [
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 503}
+        },
+        {"jwks": "primary"},
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200},
+          "within": "15s"
+        }
+      ]
+    },
+    {
+      "id": "jwks-refresh-to-empty-keeps-keys",
+      "pins": "After a good load, a refresh (forced by an unknown kid) returning an empty JWKS keeps the keys: valid tokens are still admitted (#23, #28).",
+      "steps": [
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        },
+        {"jwks": "empty"},
+        {
+          "token": {"kid": "unknown", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 401}
+        },
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        }
+      ]
+    },
+    {
+      "id": "jwks-refresh-to-no-keys-keeps-keys",
+      "pins": "After a good load, a refresh returning a JWKS without a keys member keeps the keys (#23, #28).",
+      "steps": [
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        },
+        {"jwks": "no-keys"},
+        {
+          "token": {"kid": "unknown", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 401}
+        },
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        }
+      ]
+    },
+    {
+      "id": "jwks-refresh-to-oct-only-keeps-keys",
+      "pins": "After a good load, a refresh whose every key is dropped keeps the keys (#23, #28).",
+      "steps": [
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        },
+        {"jwks": "oct-only"},
+        {
+          "token": {"kid": "unknown", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 401}
+        },
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        }
+      ]
+    },
+    {
+      "id": "jwks-rotation",
+      "pins": "Key rotation: a token signed with a new kid is admitted at once (an unknown kid refreshes the JWKS); the retired kid is then refused; and unknown kids are rate limited: 20 concurrent forged kids are all refused and drive at most one fetch (#27).",
+      "steps": [
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        },
+        {"jwks": "rotated"},
+        {
+          "token": {"key": "rotated", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        },
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 401}
+        },
+        {
+          "token": {"key": "fresh", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 401},
+          "repeat": 20,
+          "jwksFetchesAtMost": 1
+        }
+      ]
+    },
+    {
+      "id": "jwks-rotation-overlap",
+      "pins": "A rotation that publishes the new key beside the old one keeps both kids admitted (#27).",
+      "steps": [
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        },
+        {"jwks": "overlap"},
+        {
+          "token": {"key": "rotated", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        },
+        {
+          "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+          "request": {"method": "PUT", "path": "/v1/users/u1"},
+          "expect": {"status": 200}
+        }
+      ]
+    }
+  ]
+}

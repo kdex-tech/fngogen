@@ -1,0 +1,59 @@
+{
+  "fixture": "test-fixtures/openapi-spec-apikey-header.json",
+  "about": "PUT /v1/users/{id} is [{bearer: [users:write]}, {apiKeyHeader: [users:write]}, {apiKeyQuery: [users:write]}] (200), the shape knowdb's functions declare. An apiKey alternative only tells the proxy to accept API keys: the function drops it, so it never widens access (#25).",
+  "cases": [
+    {
+      "id": "apikey-header-fat-holding-strings-200",
+      "pins": "A FAT holding the bearer strings and the grant is admitted (#25).",
+      "token": {"claims": {"entitlements": ["users:write", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200}
+    },
+    {
+      "id": "apikey-header-fat-lacking-strings-403",
+      "pins": "A FAT lacking the strings is 403: the apiKey alternatives are dropped, not widened (#25).",
+      "token": {"claims": {"entitlements": ["other", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "apikey-header-fat-no-entitlements-403",
+      "pins": "A FAT with no entitlements is 403 (#25).",
+      "token": {},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "apikey-header-scope-claim-ignored-403",
+      "pins": "A scope claim grants nothing (#18).",
+      "token": {"claims": {"scope": "users:write"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "apikey-header-scopes-claim-ignored-403",
+      "pins": "A scopes claim grants nothing (#18).",
+      "token": {"claims": {"scopes": ["users:write"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "apikey-header-api-token-header-401",
+      "pins": "The API key header is not read by the function: no FAT is 401 (#18, #25).",
+      "request": {"method": "PUT", "path": "/v1/users/u1", "headers": {"X-API-TOKEN": "v4.public.x"}},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "apikey-header-api-token-cookie-401",
+      "pins": "An API key cookie is not read (#18, #25).",
+      "request": {"method": "PUT", "path": "/v1/users/u1", "headers": {"Cookie": "X-API-TOKEN=v4.public.x"}},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "apikey-header-api-token-query-401",
+      "pins": "An API key query parameter is not read (#18, #25).",
+      "request": {"method": "PUT", "path": "/v1/users/u1?api_token=v4.public.x"},
+      "expect": {"status": 401}
+    }
+  ]
+}

@@ -71,6 +71,12 @@ else
 	go test $(TEST_PKGS) -coverprofile cover.out $(TEST_ARGS)
 endif
 
+# The conformance suite (conformance/, docs/conformance.md) is one of
+# TEST_PKGS, so `make test` runs it; this target runs it alone.
+.PHONY: conformance
+conformance: ## Run the HTTP-level conformance suite against every backend.
+	go test ./conformance/ -count=1 $(TEST_ARGS)
+
 .PHONY: coverage
 coverage: test ## Generate and view test coverage report.
 	@echo "--> Generating coverage report"
