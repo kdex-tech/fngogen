@@ -98,6 +98,11 @@ func TestDefaultResponse(t *testing.T) {
 	securityAnswer("missing token", call("POST", "", item), http.StatusUnauthorized, "unauthorized")
 	securityAnswer("expired token", call("POST", expired, item), http.StatusUnauthorized, "unauthorized")
 	securityAnswer("under-entitled token, no {}", call("POST", underEntitled, item), http.StatusForbidden, "forbidden")
+	// kdex-tech/fngogen#34: a token holding entitlements but not the
+	// function grant is refused even where the operation has {}, as at the
+	// gate, through the same answer.
+	ungranted := signTestJWT(t, priv, jwt.MapClaims{"entitlements": []string{"items:write"}, "exp": exp})
+	securityAnswer("token lacking the function grant, with {}", call("PUT", ungranted, item), http.StatusForbidden, "forbidden")
 
 	if got := call("PUT", underEntitled, item); got.status != http.StatusNoContent {
 		t.Errorf("under-entitled token, with {}: %d %q, want 204 (admitted as anonymous)", got.status, got.body)

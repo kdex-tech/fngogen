@@ -28,8 +28,9 @@ Each change, and what to do about it. The sections below give the details.
 - A secured operation now also requires the FAT's `entitlements` to hold the function grant, `functions:<basePath>:read`, besides one of its alternatives. It is the grant host-manager's gate requires on every request to the function, whatever the HTTP method.
 - `<basePath>` is the KDexFunction's `spec.api.basePath`, which host-manager passes to the function as `FUNCTION_BASEPATH`. A secured function refuses to start without it, as it does without `AUDIENCE`.
 - The grant is matched as the gate matches it, so `functions:read`, `functions:*:read` and `functions:<basePath>:all` hold it too. `functions:<basePath>:write` does not.
-- It is checked once per request, before the alternatives. A valid token lacking it gets 403. On an operation with `{}`, it is admitted as anonymous instead, like a token that satisfies no alternative.
-- A call with no token is never checked for it: `{}` and `security: []` stay anonymous. The proxy sends anonymous callers no FAT, and lets them through on the host's anonymous entitlements, which the function never applies.
+- It is checked once per request, before the alternatives. A valid token holding entitlements but not the grant gets 403 on every operation, including one with `{}`, as at the gate.
+- A token holding no entitlement (the claim absent, `null` or `[]`) is the gate's anonymous caller: the gate let it through on the host's anonymous entitlements, which the function doesn't have. It still satisfies only `{}`, as before, so it is admitted as anonymous there and refused (403) elsewhere.
+- A call with no token is never checked for it: `{}` and `security: []` stay anonymous. The proxy sends anonymous callers no FAT.
 - **Not a breaking change** for any FAT host-manager v0.40.4 or later mints:
   - Proxied calls: the gate refuses a caller who holds any entitlement but not the grant, so every FAT that carries entitlements holds it. A FAT for a caller holding no entitlement carries none, and satisfies only `{}`, as before.
   - Token exchange and `client_credentials` with `resource`: since v0.40.4 these mints check the same grant, so they issue no FAT the gate would refuse.
@@ -71,7 +72,8 @@ A function's spec also tells the proxy which credentials to admit. Each scheme n
 | Request | Answer |
 |---|---|
 | No token, or an invalid or expired one | 401 `{"error_message":"unauthorized"}` |
-| A valid token that lacks the function grant (#34) or satisfies none of the operation's alternatives (no `{}`) | 403 `{"error_message":"forbidden"}` |
+| A valid token holding entitlements but not the function grant (#34), whatever the operation's alternatives | 403 `{"error_message":"forbidden"}` |
+| A valid token that satisfies none of the operation's alternatives (no `{}`) | 403 `{"error_message":"forbidden"}` |
 | A token, while the host's JWKS has not loaded | 503 with `Retry-After` |
 
 - The 401 body no longer says why the token was refused. The reason is in the function's log, quoted and capped in length.

@@ -13,9 +13,12 @@ import (
 // grant, functions:<FUNCTION_BASEPATH>:read, as host-manager's gate requires
 // on every request, besides one of the operation's alternatives. The grant is
 // matched as the gate matches it, so wildcard and short forms count, and the
-// gate's verb is read whatever the HTTP method. A token lacking it satisfies
-// no alternative: 403 without {}, anonymous through {}. A request with no
-// token is never checked for it, so anonymous operations stay anonymous.
+// gate's verb is read whatever the HTTP method. A token holding entitlements
+// but not the grant is 403 on every operation, {} or not, as at the gate. A
+// token holding no entitlement (claim absent, null or empty) is the gate's
+// anonymous caller: it lacks the grant too, but is still admitted through {}.
+// A request with no token is never checked for it, so anonymous operations
+// stay anonymous.
 func TestFunctionGrant(t *testing.T) {
 	priv := startTestJWKS(t)
 	base := startClaimsReporter(t)
@@ -43,7 +46,13 @@ func TestFunctionGrant(t *testing.T) {
 		{"no {}: no token", "PUT", "/v1/roles/analysts", "", http.StatusUnauthorized, ""},
 		// PUT /v1/users/{id}: [{}, {bearer:[a]}].
 		{"{}: no token", "PUT", "/v1/users/u1", "", http.StatusInternalServerError, "claims=false verified=false"},
-		{"{}: alternative without the grant falls through to anonymous", "PUT", "/v1/users/u1", holding("a"), http.StatusInternalServerError, "claims=false verified=true"},
+		{"{}: alternative without the grant", "PUT", "/v1/users/u1", holding("a"), http.StatusForbidden, ""},
+		{"{}: another entitlement without the grant", "PUT", "/v1/users/u1", holding("x"), http.StatusForbidden, ""},
+		{"{}: the grant but no alternative stays anonymous", "PUT", "/v1/users/u1", holding("x", functionGrant), http.StatusInternalServerError, "claims=false verified=true"},
+		{"{}: no entitlements claim stays anonymous", "PUT", "/v1/users/u1", signTestJWT(t, priv, jwt.MapClaims{"exp": exp}), http.StatusInternalServerError, "claims=false verified=true"},
+		{"{}: null entitlements stays anonymous", "PUT", "/v1/users/u1", signTestJWT(t, priv, jwt.MapClaims{"entitlements": nil, "exp": exp}), http.StatusInternalServerError, "claims=false verified=true"},
+		{"{}: empty entitlements stays anonymous", "PUT", "/v1/users/u1", holding(), http.StatusInternalServerError, "claims=false verified=true"},
+		{"no {}: empty entitlements", "PUT", "/v1/roles/analysts", holding(), http.StatusForbidden, ""},
 		{"{}: alternative and the grant", "PUT", "/v1/users/u1", holding("a", functionGrant), http.StatusInternalServerError, "claims=true verified=true"},
 		// GET /v1/health: security: [], no token verified.
 		{"security: []: no token", "GET", "/v1/health", "", http.StatusInternalServerError, ""},

@@ -171,13 +171,18 @@ type securityAnswer struct {
 // permitted --, 503 with Retry-After while the host's JWKS hasn't loaded, so
 // no token can be verified, and a generic 401 for a missing or invalid token,
 // whose reason is logged. The host's denial contract tells 401 from 403, and
-// clients answer a 401 by re-authenticating. SecurityErrorHandler and
+// clients answer a 401 by re-authenticating. A valid token holding
+// entitlements but not the function grant (errFunctionGrantMissing) is 403
+// too, whatever the operation's alternatives. SecurityErrorHandler and
 // securityErrorsFirst both answer from it, so the two paths cannot disagree.
-// See kdex-tech/fngogen#21, #23 and #28.
+// See kdex-tech/fngogen#21, #23, #28 and #34.
 func securityAnswerFor(ctx context.Context, err error) (securityAnswer, bool) {
 	var unavailable *verifierUnavailableError
 	if errors.As(err, &unavailable) {
 		return securityAnswer{http.StatusServiceUnavailable, "token verifier unavailable", retryAfterSeconds(unavailable.retryAfter)}, true
+	}
+	if errors.Is(err, errFunctionGrantMissing) {
+		return securityAnswer{status: http.StatusForbidden, message: "forbidden"}, true
 	}
 	if errors.Is(err, ogenerrors.ErrSecurityRequirementIsNotSatisfied) {
 		if o, ok := ctx.Value(authOutcomeContextKey{}).(*authOutcome); ok && o.forbidden {
@@ -433,6 +438,13 @@ const (
 // errVerifierUnavailable is parseJWT's error until the JWKS has loaded, as a
 // *verifierUnavailableError.
 var errVerifierUnavailable = errors.New("token verifier unavailable: the JWKS has not loaded")
+
+// errFunctionGrantMissing is authorize's error for a valid token that holds
+// entitlements but not the function grant (holdsFunctionGrant). It is an
+// error, not a skipped alternative, so an operation's {} can't admit the
+// token as anonymous: host-manager's gate refuses that caller on every
+// operation. securityAnswerFor answers it 403. See kdex-tech/fngogen#34.
+var errFunctionGrantMissing = errors.New("token lacks the function grant")
 
 // verifierUnavailableError is errVerifierUnavailable with the loader's
 // current backoff, which SecurityErrorHandler answers as Retry-After.
@@ -910,8 +922,10 @@ func (s *security) parseJWT(tokenString string) (*jwt.Token, error) {
 // alternatives to bearer and drops the apiKey ones).
 //
 // A token that fails verification is an error, which ogen answers with 401. A
-// valid token that lacks the function grant (holdsFunctionGrant) or satisfies
-// none of the operation's alternatives is skipped
+// valid token holding entitlements but not the function grant is an error
+// too (errFunctionGrantMissing), answered 403 even where the operation has
+// {}. A valid token that satisfies none of the operation's alternatives is
+// skipped
 // (ogenerrors.ErrSkipServerSecurity): ogen then refuses the call -- with 403,
 // see SecurityErrorHandler -- unless the operation also declares an empty
 // alternative ({}), in which case the call proceeds as anonymous, without the
@@ -947,8 +961,10 @@ func (s *security) HandleBearer(ctx context.Context, operationName api.Operation
 // holdsFunctionGrant), then against each of the requested operation's
 // alternatives in operationRequirements, and returns ctx carrying the claims
 // when the grant is held and one alternative is satisfied. ok == false with a
-// nil error means the grant is missing or no alternative is satisfied; an
-// error means the claims are malformed or the request never passed through
+// nil error means no alternative is satisfied (a token holding no
+// entitlement never holds the grant either); errFunctionGrantMissing means
+// the token holds entitlements but not the grant; any other error means the
+// claims are malformed or the request never passed through
 // bindRequestPlaceholders.
 func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context.Context, bool, error) {
 	if claims == nil {
@@ -1013,11 +1029,19 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 	ent := s.checker.ParseEntitlements(presented)
 
 	// The function grant first, once per request, as the gate checks it
-	// before the operation's requirements: a token lacking it satisfies no
-	// alternative. See holdsFunctionGrant.
+	// before the operation's requirements. A token holding entitlements but
+	// not the grant is refused outright (errFunctionGrantMissing, 403), even
+	// where the operation has {}: the gate refuses that caller on every
+	// operation. A token holding none is the gate's anonymous caller, whose
+	// grant came from the host's anonymous entitlements, which the function
+	// doesn't have: it satisfies no alternative, so {} still admits it as
+	// anonymous. See holdsFunctionGrant.
 	if !s.holdsFunctionGrant(ent) {
 		if s.debug {
 			fmt.Println("[DEBUG]", len(held), "held entitlements lack the function grant for", s.basePath)
+		}
+		if len(held) > 0 {
+			return nil, false, errFunctionGrantMissing
 		}
 		return nil, false, nil
 	}
