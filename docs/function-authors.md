@@ -23,6 +23,18 @@ Each change, and what to do about it. The sections below give the details.
 | `CLOCK_SKEW_SECONDS` and `SHUTDOWN_GRACE_SECONDS` are capped at 300; a larger value is logged and the default used. | Set each to 300 or less. |
 | The fngogen image runs as `65532:65532`, and its binaries are no longer world-writable. | The codegen Job already runs as 65532. Run the image elsewhere with a `WORKDIR` that UID can write. |
 
+## After 0.8.0: the function grant (#34)
+
+- A secured operation now also requires the FAT's `entitlements` to hold the function grant, `functions:<basePath>:read`, besides one of its alternatives. It is the grant host-manager's gate requires on every request to the function, whatever the HTTP method.
+- `<basePath>` is the KDexFunction's `spec.api.basePath`, which host-manager passes to the function as `FUNCTION_BASEPATH`. A secured function refuses to start without it, as it does without `AUDIENCE`.
+- The grant is matched as the gate matches it, so `functions:read`, `functions:*:read` and `functions:<basePath>:all` hold it too. `functions:<basePath>:write` does not.
+- It is checked once per request, before the alternatives. A valid token lacking it gets 403. On an operation with `{}`, it is admitted as anonymous instead, like a token that satisfies no alternative.
+- A call with no token is never checked for it: `{}` and `security: []` stay anonymous. The proxy sends anonymous callers no FAT, and lets them through on the host's anonymous entitlements, which the function never applies.
+- **Not a breaking change** for any FAT host-manager v0.40.4 or later mints:
+  - Proxied calls: the gate refuses a caller who holds any entitlement but not the grant, so every FAT that carries entitlements holds it. A FAT for a caller holding no entitlement carries none, and satisfies only `{}`, as before.
+  - Token exchange and `client_credentials` with `resource`: since v0.40.4 these mints check the same grant, so they issue no FAT the gate would refuse.
+  - Behind an older host-manager, a `client_credentials` or exchanged FAT whose client lacks the grant is now refused (403). Grant the client `functions:<basePath>:read`, or upgrade host-manager.
+
 ## 0.8.0: security behaviour changes
 
 These apply to every function whose spec declares security, at its next regeneration.
@@ -59,7 +71,7 @@ A function's spec also tells the proxy which credentials to admit. Each scheme n
 | Request | Answer |
 |---|---|
 | No token, or an invalid or expired one | 401 `{"error_message":"unauthorized"}` |
-| A valid token that satisfies none of the operation's alternatives (no `{}`) | 403 `{"error_message":"forbidden"}` |
+| A valid token that lacks the function grant (#34) or satisfies none of the operation's alternatives (no `{}`) | 403 `{"error_message":"forbidden"}` |
 | A token, while the host's JWKS has not loaded | 503 with `Retry-After` |
 
 - The 401 body no longer says why the token was refused. The reason is in the function's log, quoted and capped in length.
@@ -82,6 +94,7 @@ A function's spec also tells the proxy which credentials to admit. Each scheme n
 |---|---|---|---|
 | `CLOCK_SKEW_SECONDS` | 30 | 0 to 300 | logged, default used |
 | `SHUTDOWN_GRACE_SECONDS` | 20 | 0 to 300 | logged, default used |
+| `FUNCTION_BASEPATH` (#34, set by host-manager) | none: required by a secured function | the function's `spec.api.basePath` | empty: the function exits at startup |
 
 ### Your own error handler (#21)
 
@@ -122,4 +135,4 @@ A function's spec also tells the proxy which credentials to admit. Each scheme n
 
 - **A revoked key stays trusted while the host is unreachable.** Once the JWKS has loaded, the function keeps the last keys when a refresh fails. A key the host revoked is trusted until a refresh succeeds.
 - **A rotated key can wait up to a minute.** An unknown `kid` triggers at most one JWKS fetch a minute. A token signed with a just-rotated key can get 401 until that window passes; a retry then succeeds.
-- **fnnodejsgen** has none of the 0.8.0 changes above yet (#33).
+- **fnnodejsgen** has none of the 0.8.0 changes above yet, nor the function grant (#33).

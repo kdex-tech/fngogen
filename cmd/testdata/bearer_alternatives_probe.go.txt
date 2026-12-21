@@ -26,10 +26,14 @@ func TestBearerAlternatives(t *testing.T) {
 		{"part of the second alternative", withEnts([]string{"b"}), false},
 		{"no entitlements", withEnts([]string{}), false},
 		// The claim parses as the host gate's parseToStringArray reads it: a
-		// string is ONE entitlement, trimmed, never split on whitespace.
-		{"string", withEnts("a"), true},
-		{"padded string", withEnts(" a "), true},
+		// string is ONE entitlement, trimmed, never split on whitespace. So
+		// a string claim holding "a" can't also hold the function grant
+		// (kdex-tech/fngogen#34), and is refused; scopeless_bearer_probe
+		// admits a padded string holding the grant on [{bearer: []}].
+		{"string", withEnts("a"), false},
+		{"padded string", withEnts(" a "), false},
 		{"whitespace-joined string is one value", withEnts("b c"), false},
+		{"whitespace-joined string with the grant is one value", withEnts("a " + functionGrant), false},
 		{"blank string", withEnts("  "), false},
 		{"padded element", withEnts([]string{" a "}), true},
 		{"no entitlements claim", mintTestJWT(t, priv, jwt.MapClaims{"exp": exp}), false},

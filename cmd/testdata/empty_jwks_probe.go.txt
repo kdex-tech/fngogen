@@ -36,6 +36,7 @@ func TestEmptyJWKS(t *testing.T) {
 	t.Setenv("AUDIENCE", "https://fn.example.test")
 	t.Setenv("ISSUER", "https://host.example.test")
 	t.Setenv("JWKS_URL", srv.URL)
+	t.Setenv("FUNCTION_BASEPATH", testBasePath)
 
 	claims := jwt.MapClaims{"entitlements": []string{"foo", "bar"}, "exp": time.Now().Add(time.Hour).Unix()}
 	token := mintTestJWT(t, priv, claims)

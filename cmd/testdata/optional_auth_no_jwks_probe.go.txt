@@ -21,6 +21,7 @@ func TestOptionalAuthNoJWKS(t *testing.T) {
 	t.Setenv("AUDIENCE", "https://fn.example.test")
 	t.Setenv("ISSUER", "https://host.example.test")
 	t.Setenv("JWKS_URL", down.URL)
+	t.Setenv("FUNCTION_BASEPATH", testBasePath)
 	base := startClaimsReporter(t)
 
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

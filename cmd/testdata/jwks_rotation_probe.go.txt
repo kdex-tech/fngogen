@@ -49,13 +49,14 @@ func TestJWKSRotation(t *testing.T) {
 	t.Setenv("AUDIENCE", "https://fn.example.test")
 	t.Setenv("ISSUER", "https://host.example.test")
 	t.Setenv("JWKS_URL", srv.URL)
+	t.Setenv("FUNCTION_BASEPATH", testBasePath)
 	s := NewSecurity()
 
 	mint := func(kid string, k *ecdsa.PrivateKey) string {
 		tok := jwt.NewWithClaims(jwt.SigningMethodES256, jwt.MapClaims{
 			"sub": "alice", "aud": "https://fn.example.test", "iss": "https://host.example.test",
 			"iat": time.Now().Unix(), "exp": time.Now().Add(time.Hour).Unix(),
-			"entitlements": []string{"foo", "bar"},
+			"entitlements": []string{"foo", "bar", functionGrant},
 		})
 		tok.Header["kid"] = kid
 		signed, err := tok.SignedString(k)

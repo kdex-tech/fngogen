@@ -31,6 +31,7 @@ func TestJWKSBodyCapped(t *testing.T) {
 	t.Setenv("AUDIENCE", "https://fn.example.test")
 	t.Setenv("ISSUER", "https://host.example.test")
 	t.Setenv("JWKS_URL", srv.URL)
+	t.Setenv("FUNCTION_BASEPATH", testBasePath)
 	base := startFunction(t)
 
 	req, err := http.NewRequest("PUT", base+"/v1/users/u1", nil)

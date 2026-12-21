@@ -1,0 +1,57 @@
+package main
+
+import (
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+// TestFunctionGrant is kdex-tech/fngogen#34: a FAT must hold the function
+// grant, functions:<FUNCTION_BASEPATH>:read, as host-manager's gate requires
+// on every request, besides one of the operation's alternatives. The grant is
+// matched as the gate matches it, so wildcard and short forms count, and the
+// gate's verb is read whatever the HTTP method. A token lacking it satisfies
+// no alternative: 403 without {}, anonymous through {}. A request with no
+// token is never checked for it, so anonymous operations stay anonymous.
+func TestFunctionGrant(t *testing.T) {
+	priv := startTestJWKS(t)
+	base := startClaimsReporter(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	// signTestJWT, not mintTestJWT: these tokens carry exactly what is listed.
+	holding := func(ents ...string) string {
+		return signTestJWT(t, priv, jwt.MapClaims{"entitlements": ents, "exp": exp})
+	}
+	for _, tc := range []struct {
+		name, method, path, token string
+		status                    int
+		body                      string
+	}{
+		// PUT /v1/roles/{key}: [{bearer:[roles:{key}:update]}, {bearer:[z]}], no {}.
+		{"no {}: alternative without the grant", "PUT", "/v1/roles/analysts", holding("z"), http.StatusForbidden, ""},
+		{"no {}: bound alternative without the grant", "PUT", "/v1/roles/analysts", holding("roles:analysts:update"), http.StatusForbidden, ""},
+		{"no {}: alternative and the grant", "PUT", "/v1/roles/analysts", holding("z", functionGrant), http.StatusInternalServerError, ""},
+		{"no {}: the grant alone", "PUT", "/v1/roles/analysts", holding(functionGrant), http.StatusForbidden, ""},
+		{"no {}: another function's grant", "PUT", "/v1/roles/analysts", holding("z", "functions:/v1/other:read"), http.StatusForbidden, ""},
+		{"no {}: a basePath prefix's grant", "PUT", "/v1/roles/analysts", holding("z", "functions:/v1:read"), http.StatusForbidden, ""},
+		{"no {}: write is not the gate's verb", "PUT", "/v1/roles/analysts", holding("z", "functions:"+testBasePath+":write"), http.StatusForbidden, ""},
+		{"no {}: all covers read", "PUT", "/v1/roles/analysts", holding("z", "functions:"+testBasePath+":all"), http.StatusInternalServerError, ""},
+		{"no {}: short-form wildcard grant", "PUT", "/v1/roles/analysts", holding("z", "functions:read"), http.StatusInternalServerError, ""},
+		{"no {}: explicit wildcard grant", "PUT", "/v1/roles/analysts", holding("z", "functions:*:read"), http.StatusInternalServerError, ""},
+		{"no {}: no token", "PUT", "/v1/roles/analysts", "", http.StatusUnauthorized, ""},
+		// PUT /v1/users/{id}: [{}, {bearer:[a]}].
+		{"{}: no token", "PUT", "/v1/users/u1", "", http.StatusInternalServerError, "claims=false verified=false"},
+		{"{}: alternative without the grant falls through to anonymous", "PUT", "/v1/users/u1", holding("a"), http.StatusInternalServerError, "claims=false verified=true"},
+		{"{}: alternative and the grant", "PUT", "/v1/users/u1", holding("a", functionGrant), http.StatusInternalServerError, "claims=true verified=true"},
+		// GET /v1/health: security: [], no token verified.
+		{"security: []: no token", "GET", "/v1/health", "", http.StatusInternalServerError, ""},
+		{"security: []: token without the grant", "GET", "/v1/health", holding("a"), http.StatusInternalServerError, ""},
+	} {
+		status, body := call(t, tc.method, base+tc.path, tc.token)
+		if status != tc.status || !strings.Contains(body, tc.body) {
+			t.Errorf("%s: status %d body %s, want %d with %q", tc.name, status, body, tc.status, tc.body)
+		}
+	}
+}

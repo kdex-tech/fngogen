@@ -332,12 +332,22 @@ type security struct {
 	// requirements is operationRequirements, parsed once: for each route,
 	// one ParsedRequirements per alternative, in the same order.
 	requirements map[string][]entitlements.ParsedRequirements
+	// basePath is FUNCTION_BASEPATH, the function's spec.api.basePath: the
+	// resource name of the function grant. See holdsFunctionGrant.
+	basePath string
 }
 
 func NewSecurity() *security {
 	audience := os.Getenv("AUDIENCE")
 	if audience == "" {
 		log.Fatal("AUDIENCE environment variable is required for security")
+	}
+
+	// host-manager sets it to the KDexFunction's spec.api.basePath, the
+	// value its gate names the function grant by. See holdsFunctionGrant.
+	basePath := os.Getenv("FUNCTION_BASEPATH")
+	if basePath == "" {
+		log.Fatal("FUNCTION_BASEPATH environment variable is required for security")
 	}
 
 	debug := os.Getenv("DEBUG")
@@ -361,6 +371,7 @@ func NewSecurity() *security {
 	// See kdex-tech/fngogen#25.
 	s := &security{
 		audience: audience,
+		basePath: basePath,
 		checker: *entitlements.NewEntitlementsChecker(nil, "bearer", false),
 		debug: debug == "true",
 		issuer: issuer,
@@ -899,12 +910,13 @@ func (s *security) parseJWT(tokenString string) (*jwt.Token, error) {
 // alternatives to bearer and drops the apiKey ones).
 //
 // A token that fails verification is an error, which ogen answers with 401. A
-// valid token that satisfies none of the operation's alternatives is skipped
+// valid token that lacks the function grant (holdsFunctionGrant) or satisfies
+// none of the operation's alternatives is skipped
 // (ogenerrors.ErrSkipServerSecurity): ogen then refuses the call -- with 403,
 // see SecurityErrorHandler -- unless the operation also declares an empty
 // alternative ({}), in which case the call proceeds as anonymous, without the
 // token's claims under UserContextKey. Either way a valid token's claims are
-// under VerifiedTokenContextKey. See kdex-tech/fngogen#18, #21 and #25.
+// under VerifiedTokenContextKey. See kdex-tech/fngogen#18, #21, #25 and #34.
 func (s *security) HandleBearer(ctx context.Context, operationName api.OperationName, t api.Bearer) (context.Context, error) {
 	token, err := s.parseJWT(t.Token)
 	if err != nil || !token.Valid {
@@ -931,11 +943,13 @@ func (s *security) HandleBearer(ctx context.Context, operationName api.Operation
 	return authed, nil
 }
 
-// authorize checks the token's entitlements against each of the requested
-// operation's alternatives in operationRequirements, and returns ctx carrying
-// the claims when one is satisfied. ok == false with a nil error means no
-// alternative is satisfied; an error means the claims are malformed or the
-// request never passed through bindRequestPlaceholders.
+// authorize checks the token's entitlements for the function grant (see
+// holdsFunctionGrant), then against each of the requested operation's
+// alternatives in operationRequirements, and returns ctx carrying the claims
+// when the grant is held and one alternative is satisfied. ok == false with a
+// nil error means the grant is missing or no alternative is satisfied; an
+// error means the claims are malformed or the request never passed through
+// bindRequestPlaceholders.
 func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context.Context, bool, error) {
 	if claims == nil {
 		return nil, false, fmt.Errorf("missing required claims")
@@ -989,10 +1003,25 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 	// (internal/auth/authorization.go userEntitlements): under "bearer" only
 	// when the token holds at least one. The checker refuses a scheme whose
 	// bucket is absent, so a token holding none satisfies no alternative
-	// that names bearer -- not even {bearer: []} -- exactly as at the gate,
-	// whose anonymous fallback the function doesn't apply. Parsed on the
-	// first alternative that binds, at most once. See kdex-tech/fngogen#25.
-	var ent *entitlements.ParsedEntitlements
+	// that names bearer -- not even {bearer: []} -- nor the function grant,
+	// exactly as at the gate, whose anonymous fallback the function doesn't
+	// apply. See kdex-tech/fngogen#25.
+	presented := entitlements.Entitlements{}
+	if len(held) > 0 {
+		presented["bearer"] = held
+	}
+	ent := s.checker.ParseEntitlements(presented)
+
+	// The function grant first, once per request, as the gate checks it
+	// before the operation's requirements: a token lacking it satisfies no
+	// alternative. See holdsFunctionGrant.
+	if !s.holdsFunctionGrant(ent) {
+		if s.debug {
+			fmt.Println("[DEBUG]", len(held), "held entitlements lack the function grant for", s.basePath)
+		}
+		return nil, false, nil
+	}
+
 	for i, parsed := range reqs {
 		// Bind each {placeholder} to the instance this request addresses before
 		// verifying: unbound, it is a literal only a held wildcard satisfies. An
@@ -1006,15 +1035,7 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 			}
 			continue
 		}
-		if ent == nil {
-			presented := entitlements.Entitlements{}
-			if len(held) > 0 {
-				presented["bearer"] = held
-			}
-			parsedHeld := s.checker.ParseEntitlements(presented)
-			ent = &parsedHeld
-		}
-		if s.checker.VerifyParsedEntitlements(*ent, bound) {
+		if s.checker.VerifyParsedEntitlements(ent, bound) {
 			// The one satisfied alternative of the one handler: the token's
 			// claims are the caller's, with nothing to merge them into.
 			return context.WithValue(ctx, UserContextKey, claims), true, nil
@@ -1025,6 +1046,22 @@ func (s *security) authorize(ctx context.Context, claims jwt.MapClaims) (context
 		fmt.Println("[DEBUG]", len(held), "held entitlements satisfy none of", alts, "bound to keys", bindingKeys(binding))
 	}
 	return nil, false, nil
+}
+
+// holdsFunctionGrant reports whether the held entitlements carry the function
+// grant, functions:<FUNCTION_BASEPATH>:read, which host-manager's gate
+// requires on every request whatever the method (internal/host/proxy.go
+// verifyFunctionAccess), and which its token-exchange and client_credentials
+// mints require too. It is the gate's own call, without the operation's
+// requirements, which authorize checks after it, so the library matches the
+// grant: functions:read, functions:*:read and functions:<basePath>:all hold
+// it too. The library refuses a basePath containing ':' with an error, which
+// the gate answers as a denial; so does this. A token without a held
+// entitlement holds no grant: the gate's anonymous set doesn't apply here,
+// and such a token satisfies only {} anyway. See kdex-tech/fngogen#34.
+func (s *security) holdsFunctionGrant(ent entitlements.ParsedEntitlements) bool {
+	ok, err := s.checker.VerifyResourceParsedEntitlements("functions", s.basePath, ent, entitlements.ParsedRequirements{})
+	return err == nil && ok
 }
 
 // debugClaims renders a token's claims for DEBUG output: every claim's name,

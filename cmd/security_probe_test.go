@@ -275,6 +275,37 @@ func TestGenerate_OptionalAuth(t *testing.T) {
 	})
 }
 
+// TestGenerate_FunctionGrant is kdex-tech/fngogen#34: besides one of the
+// operation's alternatives, a FAT must hold the function grant
+// functions:<FUNCTION_BASEPATH>:read, which host-manager's gate requires on
+// every request. The optional-auth fixture gives an operation without {}, one
+// with {}, and one with security: [], served by the claims-reporting server.
+//
+// The grant is checked once per request, before the alternatives, not added
+// to each of them: the generated table holds only the spec's strings, and
+// main.go makes the one grant check the gate makes, with the entitlements
+// library's VerifyResourceParsedEntitlements.
+func TestGenerate_FunctionGrant(t *testing.T) {
+	generateFixture(t, "openapi-spec-optional-auth.json")
+	writeJWTProbeHelpers(t)
+	writeProbeSource(t, "optional_auth_server")
+
+	src, err := os.ReadFile("cmd/main.go")
+	require.NoError(t, err)
+	code := withoutComments(t, src)
+	assert.Equal(t, 1, strings.Count(code, "VerifyResourceParsedEntitlements"),
+		"main.go checks the function grant in exactly one place")
+	assert.NotContains(t, code, `"functions:`,
+		"the grant is not written into operationRequirements")
+
+	t.Run("grant required", func(t *testing.T) {
+		runProbeFile(t, "function_grant")
+	})
+	t.Run("FUNCTION_BASEPATH required", func(t *testing.T) {
+		runProbeFile(t, "function_grant_env")
+	})
+}
+
 // TestGenerate_ScopelessBearerMatchesGate is kdex-tech/fngogen#25 (quad 2):
 // {bearer: []} asks for a valid token holding at least one entitlement, as
 // at host-manager's gate, which files a "bearer" bucket only for a caller

@@ -67,7 +67,7 @@ A KDexFunction's `spec.api` may declare several security schemes on an operation
   - an exchanged FAT (`kdexauth.Exchange`);
   - a `client_credentials` + `resource` token.
 
-  On those paths the function's check is the only one.
+  On those paths the function's check is the only one. *(Since host-manager v0.40.4 both mints check `functions:<basePath>:read` too, and since fngogen#34 so does the function: see "Function grant (fngogen#34)" below.)*
 - **Anonymous requests get no FAT.** The proxy deletes `Authorization`.
   - A function's ops reach anonymous callers only when they declare `security: []` (no auth) or include an empty alternative `{}` (optional auth).
   - At the gate, an empty alternative is a requirement with nothing to satisfy. Anonymous reach to the function as a whole still needs `functions:<basePath>:read` from the host's anonymous set, as today's public ops already do.
@@ -183,7 +183,7 @@ Ruled 2026-12-19. The function only ever receives FATs. A function's api spec al
   - fngogen answered 401 for every security failure, through ogen. *Superseded by fngogen#21 (0.8.0):* fngogen now answers 401 for a missing or invalid token and 403 for a valid token that satisfies no alternative, like fnnodejsgen. See "Status codes and runtime behaviour since 0.8.0" below.
   - fnnodejsgen answers 401 for a missing or invalid token and 403 for an entitlements mismatch.
   - The "FAT with no `entitlements` claim" test therefore expects 403 in both generators.
-- **The function does not add the gate's `functions:<basePath>:read` identity check.**
+- **The function does not add the gate's `functions:<basePath>:read` identity check.** *(Superseded by fngogen#34: see "Function grant (fngogen#34)" below.)*
   - Adding it could refuse existing gate-bypassing callers whose client holds no such grant, e.g. eum → blobsqlite with resource `/db/v1`.
   - Whether bypass paths should carry that check is a separate follow-up.
 - **The release stops at tagging fngogen and fnnodejsgen** (after the quad).
@@ -213,6 +213,19 @@ Added after this design, by the fngogen 0.8.0 issues and their quad. fnnodejsgen
   - A JWKS with no usable public signing key (empty, every key dropped, or larger than 1 MiB) counts as not loaded. On a later refresh it leaves the previous keys in place.
 - **Leeway** (fngogen#29). `exp`, `nbf` and `iat` are checked with a leeway of `CLOCK_SKEW_SECONDS`, default 30, at most 300. A negative, unparsable or larger value is logged and replaced by the default. `iat` may not be in the future beyond the leeway. `SHUTDOWN_GRACE_SECONDS` is bounded the same way (default 20, at most 300).
 - **Error-handler composition** (fngogen#21, #23, #28). `main.go` applies the author's `ServerOptions()` first and `api.WithErrorHandler(SecurityErrorHandler)` last, so the generated handler answers security errors that reach the error handler. That alone was not "always": when every operation shares a `default` response, ogen v1.27 generates `Handler.NewError` and passes security errors to it instead of the error handler. For those specs `main.go` wraps the author's handler in `securityErrorsFirst`, whose `NewError` writes the same answer as `SecurityErrorHandler` (both use `securityAnswerFor`) through the request's `securityWriter`, then seals the writer so ogen's encoding of the returned value is discarded. The author's `NewError` gets only errors that aren't security errors. Every other error that reaches the error handler goes to `NonSecurityErrorHandler`, a variable in `main.go` that `custom.go` may set, else to ogen's default handler. fngogen refuses to generate a secured function whose hand-written files call `WithErrorHandler`, because that handler would silently stop being called.
+
+### Function grant (fngogen#34)
+
+Added after 0.8.0. host-manager's gate requires `functions:<basePath>:read` on every request to a function, before the operation's requirements (`internal/host/proxy.go` `verifyFunctionAccess`: `VerifyResourceParsedEntitlements("functions", fn.Spec.API.BasePath, held, reqs)`, no verb, so the library's default `read`, whatever the HTTP method). Since host-manager v0.40.4 its token-exchange and `client_credentials` + `resource` mints check the same grant (`functionGrantPermits`, host-manager#332). The generated function now checks it too.
+
+- **Where basePath comes from.** `FUNCTION_BASEPATH`, which host-manager's deploy sets to `spec.api.basePath` and forwards to the function's container like `AUDIENCE`. The FAT doesn't carry it (`aud` is the Knative URL) and the generated spec doesn't either (its paths are full paths). A generation-time constant would go stale for `regenerate: false` functions. A secured function exits at startup without it, as without `AUDIENCE`.
+- **How it is checked.** `holdsFunctionGrant` makes the gate's call, `VerifyResourceParsedEntitlements("functions", basePath, held, ∅)`, with the function's checker (no anonymous or base entitlements). So the library builds the grant string, no code in fngogen does, and wildcard and short forms (`functions:read`, `functions:*:read`, `functions:<basePath>:all`) hold it as at the gate. A basePath containing `:` is a library error, answered as a denial as at the gate (the CRD's pattern forbids it anyway).
+- **When.** In `authorize`, once per request, after the token verifies and before the alternatives. Only operations with a non-empty alternative verify a token, so `{}`-only and `security: []` operations are unaffected. The grant is not written into `operationRequirements`.
+- **Outcome.** A valid token lacking the grant satisfies no alternative: 403 on an operation without `{}`; admitted as anonymous (no `UserContextKey`, `VerifiedTokenContextKey` set) on one with `{}`.
+  - The gate is stricter on `{}` operations: it refuses a caller holding entitlements but not the grant (its anonymous set applies only to a caller holding none). The function could mirror that with a 403, but chose the existing optional-auth rule instead: a valid token that satisfies nothing proceeds as anonymous, and a refusal would only refuse a caller who gets the same access by dropping the token. It is never more than anonymous access, and only reachable around the gate.
+- **The anonymous fallback.** The gate applies the host's anonymous entitlements only to a caller holding none, and that caller's FAT carries no `entitlements`, which satisfies only `{}` at the function (fngogen#25). So the function needs no anonymous set to agree with the gate on every FAT that carries entitlements.
+- **Not breaking** for FATs from host-manager v0.40.4 or later: a proxied caller holding any entitlement passed the gate only by holding the grant, and the FAT's `entitlements` are the ones the gate checked (`Project` copies the enriched claim); exchanged and `client_credentials` FATs are minted only for subjects holding it. Behind an older host-manager, a `client_credentials` or exchanged FAT for a client without the grant (the eum → blobsqlite `/db/v1` case above) is now refused.
+- **Tests.** `TestGenerate_FunctionGrant`: the probe matrix on the optional-auth fixture, a structural check that `main.go` checks the grant in one place and never writes it into the table, and a child-process probe that `NewSecurity` exits without `FUNCTION_BASEPATH`. The shared probe helper `mintTestJWT` adds the grant to every non-empty `[]string` `entitlements` claim, as the gate guarantees for a proxied FAT; `signTestJWT` signs claims as given.
 
 ### Known limits
 

@@ -1,0 +1,29 @@
+package main
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// TestFunctionBasePathRequired is kdex-tech/fngogen#34: without
+// FUNCTION_BASEPATH the function can't name the grant the gate requires, so
+// NewSecurity refuses to start, as it does without AUDIENCE. It runs in a
+// child process, because the refusal is log.Fatal.
+func TestFunctionBasePathRequired(t *testing.T) {
+	if os.Getenv("FUNCTION_GRANT_CHILD") == "1" {
+		NewSecurity()
+		return
+	}
+	startTestJWKS(t)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestFunctionBasePathRequired$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "FUNCTION_GRANT_CHILD=1", "FUNCTION_BASEPATH=")
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("NewSecurity started without FUNCTION_BASEPATH:\n%s", out)
+	}
+	if !strings.Contains(string(out), "FUNCTION_BASEPATH environment variable is required for security") {
+		t.Errorf("exit %v without naming FUNCTION_BASEPATH:\n%s", err, out)
+	}
+}

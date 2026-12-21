@@ -35,10 +35,37 @@ func startTestJWKS(t *testing.T) *ecdsa.PrivateKey {
 	t.Setenv("AUDIENCE", "https://fn.example.test")
 	t.Setenv("ISSUER", "https://host.example.test")
 	t.Setenv("JWKS_URL", srv.URL)
+	t.Setenv("FUNCTION_BASEPATH", testBasePath)
 	return priv
 }
 
+// testBasePath is the probed function's FUNCTION_BASEPATH, and functionGrant
+// the function-level grant host-manager's gate requires for it on every
+// request. See kdex-tech/fngogen#34.
+const (
+	testBasePath  = "/v1/probe"
+	functionGrant = "functions:" + testBasePath + ":read"
+)
+
+// mintTestJWT signs a FAT as the proxy mints one: the gate admits a caller
+// holding any entitlement only if they hold the function grant, so a
+// non-empty []string `entitlements` claim gets functionGrant added. A token
+// holding no entitlement, or a claim of any other shape, is signed as given.
+// signTestJWT signs the claims exactly as given.
 func mintTestJWT(t *testing.T, priv *ecdsa.PrivateKey, extra jwt.MapClaims) string {
+	t.Helper()
+	if held, ok := extra["entitlements"].([]string); ok && len(held) > 0 {
+		withGrant := jwt.MapClaims{}
+		for k, v := range extra {
+			withGrant[k] = v
+		}
+		withGrant["entitlements"] = append(append([]string{}, held...), functionGrant)
+		extra = withGrant
+	}
+	return signTestJWT(t, priv, extra)
+}
+
+func signTestJWT(t *testing.T, priv *ecdsa.PrivateKey, extra jwt.MapClaims) string {
 	t.Helper()
 	claims := jwt.MapClaims{
 		"sub": "alice", "aud": "https://fn.example.test", "iss": "https://host.example.test",
