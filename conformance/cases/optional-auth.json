@@ -108,7 +108,7 @@
     },
     {
       "id": "required-empty-array-403",
-      "pins": "No {}: a token holding nothing is 403 (#21, #25).",
+      "pins": "No {}: a token holding nothing, so neither the grant nor an alternative, is 403; on {} it is anonymous (optional-empty-array-anonymous-200) (#21, #25).",
       "token": {"claims": {"entitlements": []}},
       "request": {"method": "PUT", "path": "/v1/roles/analysts"},
       "expect": {"status": 403}
@@ -205,14 +205,14 @@
     },
     {
       "id": "grant-optional-blank-string-403",
-      "pins": "{}: a blank string claim is one empty entitlement, not anonymous and not the grant: 403 (#34).",
+      "pins": "{}: a blank string claim is one empty entitlement, not anonymous and not the grant: 403, where a token holding nothing is admitted (optional-no-claim-anonymous-200) (#34).",
       "token": {"claims": {"entitlements": "  "}},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}
     },
     {
       "id": "grant-required-blank-string-403",
-      "pins": "No {}: a blank string claim is 403 (#34).",
+      "pins": "No {}: a blank string claim is one empty entitlement, not the grant: 403, as a token holding nothing is here; grant-optional-blank-string-403 tells blank from nothing (#34).",
       "token": {"claims": {"entitlements": "  "}},
       "request": {"method": "PUT", "path": "/v1/roles/analysts"},
       "expect": {"status": 403}
@@ -232,16 +232,16 @@
     },
     {
       "id": "anonymous-entitlements-ignored-optional-200",
-      "pins": "ANONYMOUS_ENTITLEMENTS is not read: a token holding nothing is not entitled on [{}, {bearer: [a]}] (#25).",
-      "server": {"env": {"ANONYMOUS_ENTITLEMENTS": "a z"}},
+      "pins": "ANONYMOUS_ENTITLEMENTS is not read, even holding a and the grant: a token holding nothing is not entitled on [{}, {bearer: [a]}] (#25, #34).",
+      "server": {"env": {"ANONYMOUS_ENTITLEMENTS": "a z functions:/v1/probe:read"}},
       "token": {},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 200, "identity": {"entitled": false, "verified": true}}
     },
     {
       "id": "anonymous-entitlements-ignored-required-403",
-      "pins": "ANONYMOUS_ENTITLEMENTS is not read: a token holding nothing is 403 where z would admit (#25).",
-      "server": {"env": {"ANONYMOUS_ENTITLEMENTS": "a z"}},
+      "pins": "ANONYMOUS_ENTITLEMENTS is not read: a token holding nothing is 403 where z and the grant, both in it, would admit (#25, #34).",
+      "server": {"env": {"ANONYMOUS_ENTITLEMENTS": "a z functions:/v1/probe:read"}},
       "token": {},
       "request": {"method": "PUT", "path": "/v1/roles/r1"},
       "expect": {"status": 403}

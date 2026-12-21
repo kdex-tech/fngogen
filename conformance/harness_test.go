@@ -5,10 +5,16 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"io"
 	"math/big"
+	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -21,9 +27,54 @@ func TestLogProblems(t *testing.T) {
 	tok := "eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJwaWktc3ViLWFsaWNlIn0.c2lnbmF0dXJlc2lnbmF0dXJl"
 	assert.Empty(t, logProblems("JWKS from http://127.0.0.1 loaded\n", []string{tok}))
 	assert.Len(t, logProblems("security: claims sub=pii-sub-alice\n", nil), 1, "a claim value")
-	assert.Len(t, logProblems("token "+tok+"\n", []string{tok}), 2, "the token, and so its claims segment")
-	assert.Len(t, logProblems("claims eyJzdWIiOiJwaWktc3ViLWFsaWNlIn0\n", []string{tok}), 1, "the claims segment alone")
+	assert.Len(t, logProblems("token "+tok+"\n", []string{tok}), 3, "the token, its claims segment, and the marker base64-encoded in it")
+	assert.Len(t, logProblems("claims eyJzdWIiOiJwaWktc3ViLWFsaWNlIn0\n", []string{tok}), 2, "the claims segment alone, and the marker in it")
 	assert.Empty(t, logProblems("short x.y.z\n", []string{"x.y.z"}), "segments too short to be a token's are not matched")
+
+	// The marker in the forms a claim value can be logged in.
+	assert.Len(t, logProblems(`claims {"sub":"pii\u002dsub-alice"}`+"\n", nil), 1, "JSON-escaped hyphen")
+	assert.Len(t, logProblems(`claims \u0070\u0069\u0069\u002D`+"\n", nil), 1, "JSON-escaped throughout, upper-case hex")
+	for pad := range 3 {
+		for name, enc := range map[string]*base64.Encoding{
+			"url": base64.RawURLEncoding, "std": base64.StdEncoding,
+		} {
+			line := "claim " + enc.EncodeToString([]byte(strings.Repeat("x", pad)+piiMarker+"sub-alice")) + "\n"
+			assert.Len(t, logProblems(line, nil), 1, "base64 %s at alignment %d: %s", name, pad, line)
+		}
+	}
+	assert.Len(t, logProblems("claims "+b64([]byte(`{"sub":"pii-sub-alice"}`))+"\n", nil), 1, "a base64url claims object")
+}
+
+// TestStartProcessRetriesATakenPort: a server whose port another listener
+// took after it was picked is not reported ready on a dial that reaches
+// that listener; it is started again on another port.
+func TestStartProcessRetriesATakenPort(t *testing.T) {
+	taken, err := net.Listen("tcp", ":0")
+	require.NoError(t, err)
+	defer func() { _ = taken.Close() }()
+	takenPort := taken.Addr().(*net.TCPAddr).Port
+
+	pick := freePort
+	picks := 0
+	freePort = func() (int, error) {
+		picks++
+		if picks == 1 {
+			return takenPort, nil
+		}
+		return pick()
+	}
+	t.Cleanup(func() { freePort = pick })
+
+	srv, err := startProcess(t, func() *exec.Cmd { return exec.Command(os.Args[0]) }, []string{helperEnv + "=listen"})
+	require.NoError(t, err)
+	assert.Equal(t, 2, picks, "a second port after the taken one")
+	assert.NotEqual(t, fmt.Sprintf("http://127.0.0.1:%d", takenPort), srv.BaseURL)
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(srv.BaseURL)
+	require.NoError(t, err, "a dial that reached the taken port's listener, which never answers")
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	assert.Equal(t, "helper", string(body), "the dial reaches the started server")
 }
 
 func TestCheckContract(t *testing.T) {
@@ -57,6 +108,19 @@ func TestCaseProblem(t *testing.T) {
 		"jwks switch at top":    func(c *Case) { c.JWKS = "rotated" },
 		"no status":             func(c *Case) { c.Expect.Status = 0 },
 		"bad within":            func(c *Case) { c.Within = "soon" },
+		"unknown server jwks":   func(c *Case) { c.Server.JWKS = "primray" },
+		"unknown step jwks": func(c *Case) {
+			c.Steps = []Step{c.Step, {JWKS: "rotate"}}
+			c.Step = Step{}
+		},
+		"negative fetch bound": func(c *Case) { c.JWKSFetchesAtLeast = new(int32(-1)) },
+		"fetch bounds crossed": func(c *Case) {
+			c.JWKSFetchesAtLeast, c.JWKSFetchesAtMost = new(int32(2)), new(int32(1))
+		},
+		"fetch bound on a jwks switch": func(c *Case) {
+			c.Steps = []Step{c.Step, {JWKS: "rotated", JWKSFetchesAtLeast: new(int32(1))}}
+			c.Step = Step{}
+		},
 	} {
 		c := ok
 		mutate(&c)

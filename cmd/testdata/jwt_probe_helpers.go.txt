@@ -43,6 +43,11 @@ func startTestJWKS(t *testing.T) *ecdsa.PrivateKey {
 // testBasePath is the probed function's FUNCTION_BASEPATH, and functionGrant
 // the function-level grant host-manager's gate requires for it on every
 // request. See kdex-tech/fngogen#34.
+//
+// conformance/token_test.go mints the conformance suite's tokens for the
+// same audience, issuer, basePath and grant (its basePath and grant): this
+// file is compiled inside a generated module, so it cannot import them.
+// Change both together.
 const (
 	testBasePath  = "/v1/probe"
 	functionGrant = "functions:" + testBasePath + ":read"

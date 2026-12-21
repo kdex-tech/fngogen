@@ -2,10 +2,12 @@ package conformance
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -33,12 +35,40 @@ var repoRoot = func() string {
 // toolsDirs are the drivers' per-run tool directories, removed after the run.
 var toolsDirs []string
 
+// helperEnv makes the test binary, started with it, a helper process instead
+// of a test run (see helperProcess).
+const helperEnv = "CONFORMANCE_HELPER"
+
 func TestMain(m *testing.M) {
+	if mode := os.Getenv(helperEnv); mode != "" {
+		helperProcess(mode)
+		return
+	}
 	code := m.Run()
 	for _, d := range toolsDirs {
 		_ = os.RemoveAll(d)
 	}
 	os.Exit(code)
+}
+
+// helperProcess is the test binary run as a stand-in server for the
+// harness's own tests: in mode "listen", it binds PORT on every interface,
+// as a generated function does, and answers "helper"; it exits 1, saying
+// why, when it cannot bind.
+func helperProcess(mode string) {
+	if mode != "listen" {
+		fmt.Println("unknown helper mode", mode)
+		os.Exit(2)
+	}
+	l, err := net.Listen("tcp", ":"+os.Getenv("PORT"))
+	if err != nil {
+		fmt.Println(err)
+		os.Exit(1)
+	}
+	fmt.Println(http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "helper")
+	})))
+	os.Exit(1)
 }
 
 // suiteFile is one cases/*.json: the cases run against one fixture.
@@ -98,6 +128,10 @@ type Step struct {
 	Within string `json:"within,omitempty"`
 	// JWKSFetchesAtMost bounds the JWKS fetches the step may cause.
 	JWKSFetchesAtMost *int32 `json:"jwksFetchesAtMost,omitempty"`
+	// JWKSFetchesAtLeast is the JWKS fetches the step must cause, on a step
+	// whose point is a refresh (an unknown kid): without it, a server that
+	// never refreshes, keeping the keys it has, answers the same.
+	JWKSFetchesAtLeast *int32 `json:"jwksFetchesAtLeast,omitempty"`
 }
 
 // Request is the HTTP request, without its Authorization header, which the
@@ -194,10 +228,15 @@ func (c *Case) problem() string {
 		return "a case has either steps or a request, not both"
 	case len(c.Steps) == 0 && c.JWKS != "":
 		return "only a step can switch the JWKS; set server.jwks"
+	case !knownJWKS(c.Server.JWKS):
+		return fmt.Sprintf("server.jwks: no JWKS named %q", c.Server.JWKS)
 	}
 	for i, st := range c.steps() {
 		if st.Request.Method == "" && st.JWKS == "" {
 			return fmt.Sprintf("step %d has neither a request nor a JWKS switch", i)
+		}
+		if !knownJWKS(st.JWKS) {
+			return fmt.Sprintf("step %d: jwks: no JWKS named %q", i, st.JWKS)
 		}
 		if st.Request.Method != "" && st.Expect.Status == 0 {
 			return fmt.Sprintf("step %d expects no status", i)
@@ -207,6 +246,25 @@ func (c *Case) problem() string {
 				return fmt.Sprintf("step %d: within: %v", i, err)
 			}
 		}
+		if problem := st.fetchBoundsProblem(); problem != "" {
+			return fmt.Sprintf("step %d: %s", i, problem)
+		}
+	}
+	return ""
+}
+
+// fetchBoundsProblem says what is wrong with the step's JWKS fetch bounds.
+func (st *Step) fetchBoundsProblem() string {
+	least, most := st.JWKSFetchesAtLeast, st.JWKSFetchesAtMost
+	switch {
+	case least == nil && most == nil:
+		return ""
+	case st.Request.Method == "":
+		return "only a request can bound the JWKS fetches it causes"
+	case (least != nil && *least < 0) || (most != nil && *most < 0):
+		return "a JWKS fetch bound is negative"
+	case least != nil && most != nil && *least > *most:
+		return "jwksFetchesAtLeast is above jwksFetchesAtMost"
 	}
 	return ""
 }
@@ -367,10 +425,15 @@ func (r *runner) step(t *testing.T, st Step) []string {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	if st.JWKSFetchesAtMost != nil {
+	if st.JWKSFetchesAtMost != nil || st.JWKSFetchesAtLeast != nil {
+		// A fetch the request started may land just after its answer.
 		time.Sleep(100 * time.Millisecond)
-		if n := r.host.fetches.Load() - before; n > *st.JWKSFetchesAtMost {
+		n := r.host.fetches.Load() - before
+		if st.JWKSFetchesAtMost != nil && n > *st.JWKSFetchesAtMost {
 			failures = append(failures, fmt.Sprintf("%d JWKS fetches, want at most %d", n, *st.JWKSFetchesAtMost))
+		}
+		if st.JWKSFetchesAtLeast != nil && n < *st.JWKSFetchesAtLeast {
+			failures = append(failures, fmt.Sprintf("%d JWKS fetches, want at least %d", n, *st.JWKSFetchesAtLeast))
 		}
 	}
 	return failures
@@ -482,13 +545,17 @@ func (p *presentedTokens) all() []string {
 }
 
 // logProblems checks a server's whole output for PII (kdex-tech/fngogen#26,
-// #30): no claim value carrying piiMarker, and no presented token, whole or
-// its claims segment, may appear in it.
+// #30): no claim value carrying piiMarker, in any of piiForms, and no
+// presented token, whole or its claims segment, may appear in it.
 func logProblems(out string, tokens []string) []string {
 	var problems []string
 	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, piiMarker) {
-			problems = append(problems, fmt.Sprintf("the server logged a claim value: %q", line))
+		lower := strings.ToLower(line)
+		for _, f := range piiForms {
+			if strings.Contains(line, f.text) || (f.anyCase && strings.Contains(lower, f.text)) {
+				problems = append(problems, fmt.Sprintf("the server logged a claim value (%s): %q", f.form, line))
+				break
+			}
 		}
 	}
 	for _, tok := range tokens {
@@ -501,3 +568,42 @@ func logProblems(out string, tokens []string) []string {
 	}
 	return problems
 }
+
+// piiForm is one way piiMarker can be written to a log.
+type piiForm struct {
+	form, text string
+	// anyCase matches text in either case (it is lower case), for the hex
+	// digits of a JSON escape.
+	anyCase bool
+}
+
+// piiForms are the forms of piiMarker a log can carry a claim value in: as
+// is; JSON-escaped (a \u escape, which a JSON encoder may write for any
+// character); and base64, in the standard or URL alphabet, at each of the
+// three alignments the marker can take in an encoded claim or token
+// segment, keeping only the characters the marker alone decides.
+var piiForms = func() []piiForm {
+	forms := []piiForm{
+		{form: "as is", text: piiMarker},
+		{form: "JSON-escaped", text: strings.ReplaceAll(piiMarker, "-", `\u002d`), anyCase: true},
+	}
+	var escaped strings.Builder
+	for _, r := range piiMarker {
+		fmt.Fprintf(&escaped, `\u%04x`, r)
+	}
+	forms = append(forms, piiForm{form: "JSON-escaped", text: escaped.String(), anyCase: true})
+	seen := map[string]bool{}
+	for pad := range 3 {
+		// The marker starts 8*pad bits into a 24-bit group: the characters
+		// whose 6 bits all fall inside it are lo to hi.
+		lo, hi := (8*pad+5)/6, (8*pad+8*len(piiMarker))/6
+		for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.RawURLEncoding} {
+			text := enc.EncodeToString(append(make([]byte, pad), piiMarker...))[lo:hi]
+			if !seen[text] {
+				seen[text] = true
+				forms = append(forms, piiForm{form: fmt.Sprintf("base64, alignment %d", pad), text: text})
+			}
+		}
+	}
+	return forms
+}()

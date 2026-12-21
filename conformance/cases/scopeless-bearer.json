@@ -10,24 +10,38 @@
     },
     {
       "id": "scopeless-no-claim-403",
-      "pins": "[{bearer: []}]: a token without an entitlements claim holds none: 403 (#25).",
+      "pins": "[{bearer: []}]: a token without an entitlements claim holds none, so neither the grant nor the one entitlement {bearer: []} asks for: 403. The two can't be told apart here, since the grant is itself an entitlement; scopeless-grant-alone-200 is the positive pair (#25, #34).",
       "token": {},
       "request": {"method": "PUT", "path": "/v1/roles/r1"},
       "expect": {"status": 403}
     },
     {
       "id": "scopeless-empty-array-403",
-      "pins": "[{bearer: []}]: entitlements: [] is 403 (#25).",
+      "pins": "[{bearer: []}]: entitlements: [] holds none, so neither the grant nor an entitlement: 403; scopeless-grant-alone-200 is the positive pair (#25, #34).",
       "token": {"claims": {"entitlements": []}},
       "request": {"method": "PUT", "path": "/v1/roles/r1"},
       "expect": {"status": 403}
     },
     {
       "id": "scopeless-null-claim-403",
-      "pins": "[{bearer: []}]: entitlements: null is 403 (#25).",
+      "pins": "[{bearer: []}]: entitlements: null holds none, so neither the grant nor an entitlement: 403; scopeless-grant-alone-200 is the positive pair (#25, #34).",
       "token": {"claims": {"entitlements": null}},
       "request": {"method": "PUT", "path": "/v1/roles/r1"},
       "expect": {"status": 403}
+    },
+    {
+      "id": "scopeless-grant-alone-200",
+      "pins": "[{bearer: []}]: the grant alone is one held entitlement, so it passes the grant gate and satisfies {bearer: []}: admitted. The positive pair of the no-claim, [] and null 403s, which hold nothing (#25, #34).",
+      "token": {"claims": {"entitlements": ["$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 200, "identity": {"entitled": true, "verified": true}}
+    },
+    {
+      "id": "scopeless-string-grant-200",
+      "pins": "[{bearer: []}]: a string claim equal to the grant is one entitlement, the grant: admitted. The positive pair of alternatives-string-claim-403, where one string cannot hold both a and the grant (#25, #34).",
+      "token": {"claims": {"entitlements": "$grant"}},
+      "request": {"method": "PUT", "path": "/v1/roles/r1"},
+      "expect": {"status": 200, "identity": {"entitled": true, "verified": true}}
     },
     {
       "id": "scopeless-one-entitlement-200",
@@ -52,14 +66,14 @@
     },
     {
       "id": "scopeless-blank-string-403",
-      "pins": "[{bearer: []}]: a blank string claim is one empty entitlement, not the grant: 403 (#34).",
+      "pins": "[{bearer: []}]: a blank string claim is one empty entitlement, not the grant: 403, as a token holding nothing is here; scopeless-optional-blank-string-403 tells blank from nothing (#34).",
       "token": {"claims": {"entitlements": "  "}},
       "request": {"method": "PUT", "path": "/v1/roles/r1"},
       "expect": {"status": 403}
     },
     {
       "id": "scopeless-optional-blank-string-403",
-      "pins": "[{}, {bearer: []}]: a blank string claim is 403, even with {} (#34).",
+      "pins": "[{}, {bearer: []}]: a blank string claim is one empty entitlement, not the grant, so it is refused (403) where a token holding nothing is admitted through {} (scopeless-optional-no-claim-200) (#34).",
       "token": {"claims": {"entitlements": "  "}},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}

@@ -25,56 +25,56 @@
     },
     {
       "id": "alternatives-empty-array-403",
-      "pins": "entitlements: [] holds nothing: 403 (#25).",
+      "pins": "entitlements: [] holds nothing, so neither the grant nor an alternative: 403. Holding nothing cannot carry the grant, so the grant gate decides here; that [] is read as holding nothing, not refused as malformed, is pinned where {} admits it (optional-empty-array-anonymous-200) (#25).",
       "token": {"claims": {"entitlements": []}},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}
     },
     {
       "id": "alternatives-no-claim-403",
-      "pins": "No entitlements claim holds nothing: 403 (#25).",
+      "pins": "No entitlements claim holds nothing, so neither the grant nor an alternative: 403; on {} the same token is anonymous (optional-no-claim-anonymous-200) (#25).",
       "token": {},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}
     },
     {
       "id": "alternatives-null-claim-403",
-      "pins": "entitlements: null (a nil slice marshalled) is an empty list: 403 (#25).",
+      "pins": "entitlements: null (a nil slice marshalled) holds nothing, so neither the grant nor an alternative: 403; on {} it is anonymous (optional-null-claim-anonymous-200) (#25).",
       "token": {"claims": {"entitlements": null}},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}
     },
     {
       "id": "alternatives-string-claim-403",
-      "pins": "A string claim is ONE entitlement, as the gate's parseToStringArray reads it, so \"a\" cannot also hold the grant: 403 (#25, #34).",
+      "pins": "A string claim is ONE entitlement, as the gate's parseToStringArray reads it, so \"a\" cannot also hold the grant: the grant gate refuses it, 403, before the alternatives. That a string claim is read as an entitlement at all is pinned by scopeless-string-grant-200 (#25, #34).",
       "token": {"claims": {"entitlements": "a"}},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}
     },
     {
       "id": "alternatives-padded-string-claim-403",
-      "pins": "A padded string claim is one trimmed entitlement, without the grant: 403 (#25, #34).",
+      "pins": "A padded string claim is one trimmed entitlement, so \" a \" cannot also hold the grant: 403 from the grant gate. The trimming is pinned by scopeless-padded-string-grant-200 (#25, #34).",
       "token": {"claims": {"entitlements": " a "}},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}
     },
     {
-      "id": "alternatives-whitespace-joined-string-403",
-      "pins": "A whitespace-joined string is one value, never split: \"b c\" is not b and c (#25).",
-      "token": {"claims": {"entitlements": "b c"}},
+      "id": "alternatives-whitespace-joined-second-with-grant-403",
+      "pins": "A whitespace-joined string is one value, never split: split, \"b c <grant>\" would hold b, c and the grant and be admitted by the second alternative; as one value it holds none of them: 403 (#25, #34).",
+      "token": {"claims": {"entitlements": "b c functions:$basePath:read"}},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}
     },
     {
       "id": "alternatives-whitespace-joined-string-with-grant-403",
-      "pins": "A string joining a and the grant is one value: neither is held (#25, #34).",
+      "pins": "A string joining a and the grant is one value: split, it would hold a and the grant and be admitted by the first alternative; as one value it holds neither: 403 (#25, #34).",
       "token": {"claims": {"entitlements": "a functions:$basePath:read"}},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}
     },
     {
       "id": "alternatives-blank-string-claim-403",
-      "pins": "A blank string claim is one empty entitlement: not anonymous, not the grant: 403 (#34).",
+      "pins": "A blank string claim is one empty entitlement, not the grant: 403 from the grant gate. Here a token holding nothing is 403 too; blank is told from nothing on {} (grant-optional-blank-string-403, scopeless-optional-blank-string-403) (#34).",
       "token": {"claims": {"entitlements": "  "}},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}

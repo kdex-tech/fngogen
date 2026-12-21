@@ -21,6 +21,11 @@ import (
 
 // The runtime environment every function server gets: the values the host
 // would set, which the tokens below are minted for.
+//
+// cmd/testdata/jwt_probe_helpers.go.txt mints the cmd/ probes' tokens for
+// the same audience, issuer, basePath and grant (its testBasePath and
+// functionGrant): it is compiled inside a generated module, so it cannot
+// import these. Change both together.
 const (
 	audience = "https://fn.example.test"
 	issuer   = "https://host.example.test"
@@ -74,36 +79,57 @@ func ecJWK(kid string, k *ecdsa.PrivateKey, alg bool, extra string) string {
 		kid, a, b64(pub[1:33]), b64(pub[33:]), extra)
 }
 
-// jwksDocument returns the named JWKS the suite's host serves, or ok false
-// for "down", which answers 503 as a host that is still starting does.
-func (kr *keyring) jwksDocument(name string) (doc string, ok bool, err error) {
-	keys := func(jwks ...string) string { return `{"keys":[` + strings.Join(jwks, ",") + `]}` }
-	switch name {
-	case "", "primary":
-		return keys(ecJWK("k", kr.primary, true, "")), true, nil
-	case "rotated":
-		return keys(ecJWK("rotated", kr.rotated, true, "")), true, nil
-	case "overlap":
-		return keys(ecJWK("k", kr.primary, true, ""), ecJWK("rotated", kr.rotated, true, "")), true, nil
-	case "hardening":
-		// The primary key twice, declaring ES256 and declaring no alg, and
-		// the HMAC secret twice as oct keys, declaring HS256 and no alg.
-		return keys(ecJWK("es", kr.primary, true, ""), ecJWK("noalg", kr.primary, false, ""),
+// jwksDocuments are the JWKS documents the suite's host can serve, by the
+// name a case gives them (server.jwks, a step's jwks; docs/conformance.md
+// lists them, and the case validator refuses any other name): each returns
+// the document, or ok false for one that answers 503 as a host that is still
+// starting does.
+var jwksDocuments = map[string]func(kr *keyring) (doc string, ok bool){
+	"primary": func(kr *keyring) (string, bool) { return jwksKeys(ecJWK("k", kr.primary, true, "")), true },
+	"rotated": func(kr *keyring) (string, bool) { return jwksKeys(ecJWK("rotated", kr.rotated, true, "")), true },
+	"overlap": func(kr *keyring) (string, bool) {
+		return jwksKeys(ecJWK("k", kr.primary, true, ""), ecJWK("rotated", kr.rotated, true, "")), true
+	},
+	// The primary key twice, declaring ES256 and declaring no alg, and the
+	// HMAC secret twice as oct keys, declaring HS256 and no alg.
+	"hardening": func(kr *keyring) (string, bool) {
+		return jwksKeys(ecJWK("es", kr.primary, true, ""), ecJWK("noalg", kr.primary, false, ""),
 			fmt.Sprintf(`{"kty":"oct","kid":"hs","alg":"HS256","use":"sig","k":%q}`, b64(kr.secret)),
-			fmt.Sprintf(`{"kty":"oct","kid":"hsnoalg","use":"sig","k":%q}`, b64(kr.secret))), true, nil
-	case "empty":
-		return `{"keys":[]}`, true, nil
-	case "no-keys":
-		return `{}`, true, nil
-	case "oct-only":
-		return keys(fmt.Sprintf(`{"kty":"oct","kid":"hs","alg":"HS256","k":%q}`, b64(kr.secret))), true, nil
-	case "oversized":
-		// Over the 1 MiB a function reads of a JWKS.
-		return keys(ecJWK("k", kr.primary, true, fmt.Sprintf(`,"x-pad":%q`, strings.Repeat("a", 1<<20)))), true, nil
-	case "down":
-		return "", false, nil
+			fmt.Sprintf(`{"kty":"oct","kid":"hsnoalg","use":"sig","k":%q}`, b64(kr.secret))), true
+	},
+	"empty":   func(*keyring) (string, bool) { return `{"keys":[]}`, true },
+	"no-keys": func(*keyring) (string, bool) { return `{}`, true },
+	"oct-only": func(kr *keyring) (string, bool) {
+		return jwksKeys(fmt.Sprintf(`{"kty":"oct","kid":"hs","alg":"HS256","k":%q}`, b64(kr.secret))), true
+	},
+	// Over the 1 MiB a function reads of a JWKS.
+	"oversized": func(kr *keyring) (string, bool) {
+		return jwksKeys(ecJWK("k", kr.primary, true, fmt.Sprintf(`,"x-pad":%q`, strings.Repeat("a", 1<<20)))), true
+	},
+	"down": func(*keyring) (string, bool) { return "", false },
+}
+
+func jwksKeys(jwks ...string) string { return `{"keys":[` + strings.Join(jwks, ",") + `]}` }
+
+// knownJWKS reports whether a case may name the JWKS: one of jwksDocuments,
+// or "" for primary.
+func knownJWKS(name string) bool {
+	_, ok := jwksDocuments[name]
+	return name == "" || ok
+}
+
+// jwksDocument returns the named JWKS the suite's host serves (primary for
+// ""), or ok false for "down".
+func (kr *keyring) jwksDocument(name string) (doc string, ok bool, err error) {
+	if name == "" {
+		name = "primary"
 	}
-	return "", false, fmt.Errorf("unknown JWKS %q", name)
+	build, found := jwksDocuments[name]
+	if !found {
+		return "", false, fmt.Errorf("unknown JWKS %q", name)
+	}
+	doc, ok = build(kr)
+	return doc, ok, nil
 }
 
 // jwksHost is the host's JWKS endpoint, as the suite controls it: which

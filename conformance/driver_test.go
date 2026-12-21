@@ -40,7 +40,7 @@ type Driver interface {
 	// there, once per fixture. It returns the directory.
 	Generate(t *testing.T, specPath string) string
 	// Start starts the function generated in dir on a free port with
-	// exactly env (plus PORT), and returns once it accepts connections.
+	// exactly env (plus PORT), and returns once it listens there.
 	Start(t *testing.T, dir string, env []string) (*Server, error)
 }
 
@@ -77,19 +77,63 @@ func (s *Server) Stop() {
 	})
 }
 
-// startProcess runs cmd with env plus PORT, a free port, capturing its
-// stdout and stderr, and returns once the port accepts connections. A
-// process that exits first is an error carrying its output. Drivers whose
-// server is a single process share it.
-func startProcess(t *testing.T, cmd *exec.Cmd, env []string) (*Server, error) {
-	t.Helper()
+// freePort picks a port no listener holds now; a test replaces it.
+var freePort = func() (int, error) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	return port, l.Close()
+}
+
+// startProcess runs the command newCmd returns with env plus PORT, a free
+// port, capturing its stdout and stderr, and returns once the server listens
+// on it. A process that exits first is an error carrying its output. Drivers
+// whose server is a single process share it.
+//
+// The port is only free when picked: another listener of the run (a
+// parallel fixture's server or JWKS host) can take it before the server
+// binds it. Then the server exits, unable to bind, and a dial may meanwhile
+// reach the other listener. So a server is ready only once it is still
+// running startSettle after its port accepted a connection, and one that
+// exits unable to bind is started again on another port, up to startAttempts
+// times. A generic backend that kept running after failing to bind would
+// still pass for ready (see docs/conformance.md).
+func startProcess(t *testing.T, newCmd func() *exec.Cmd, env []string) (*Server, error) {
+	t.Helper()
+	var err error
+	for range startAttempts {
+		var s *Server
+		s, err = startOnce(t, newCmd(), env)
+		if !errors.Is(err, errPortTaken) {
+			return s, err
+		}
+	}
+	return nil, err
+}
+
+const (
+	startAttempts = 3
+	startSettle   = 100 * time.Millisecond
+)
+
+// errPortTaken is startOnce's error for a server that could not bind its
+// port.
+var errPortTaken = errors.New("the server's port was taken")
+
+// bindFailures are what a server's output says when its port is taken: Go's
+// net error, and Node's code.
+var bindFailures = []string{"address already in use", "EADDRINUSE"}
+
+// startOnce starts cmd on a port freePort picks; see startProcess.
+func startOnce(t *testing.T, cmd *exec.Cmd, env []string) (*Server, error) {
+	t.Helper()
+	port, err := freePort()
 	if err != nil {
 		return nil, err
 	}
-	addr := l.Addr().String()
-	port := l.Addr().(*net.TCPAddr).Port
-	_ = l.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	out := &syncBuffer{}
 	cmd.Env = append(append([]string{}, env...), fmt.Sprintf("PORT=%d", port))
@@ -104,15 +148,28 @@ func startProcess(t *testing.T, cmd *exec.Cmd, env []string) (*Server, error) {
 	}()
 	t.Cleanup(s.Stop)
 
+	exitedEarly := func() error {
+		for _, f := range bindFailures {
+			if strings.Contains(out.String(), f) {
+				return fmt.Errorf("%w (%s):\n%s", errPortTaken, addr, out.String())
+			}
+		}
+		return fmt.Errorf("the server exited before listening:\n%s", out.String())
+	}
 	for deadline := time.Now().Add(20 * time.Second); ; {
 		select {
 		case <-s.exited:
-			return nil, fmt.Errorf("the server exited before listening:\n%s", out.String())
+			return nil, exitedEarly()
 		default:
 		}
 		if c, err := net.Dial("tcp", addr); err == nil {
 			_ = c.Close()
-			return s, nil
+			select {
+			case <-s.exited:
+				return nil, exitedEarly()
+			case <-time.After(startSettle):
+				return s, nil
+			}
 		}
 		if time.Now().After(deadline) {
 			s.Stop()

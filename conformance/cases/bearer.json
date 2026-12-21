@@ -66,7 +66,7 @@
     },
     {
       "id": "bearer-no-entitlements-claim-403",
-      "pins": "A valid token without an entitlements claim satisfies only {}: 403 here (#21, #25).",
+      "pins": "A valid token without an entitlements claim holds nothing, so neither the grant nor the alternative: 403 here; on {} the same token is anonymous (optional-no-claim-anonymous-200) (#21, #25).",
       "token": {},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 403}
@@ -110,6 +110,46 @@
       "id": "bearer-sub-missing-401",
       "pins": "A token without sub is refused (401) (#32).",
       "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}, "omit": ["sub"]},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "debug-admitted-no-pii-200",
+      "pins": "With DEBUG=true, an admitted call logs no claim value or token: the server's log is checked for the PII marker, plain, JSON-escaped and base64 (#26, #30).",
+      "server": {"env": {"DEBUG": "true"}},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 200, "identity": {"entitled": true, "verified": true}}
+    },
+    {
+      "id": "debug-lacks-requirement-no-pii-403",
+      "pins": "With DEBUG=true, a call holding the grant but not the alternative logs no claim value (#26, #30).",
+      "server": {"env": {"DEBUG": "true"}},
+      "token": {"claims": {"entitlements": ["foo", "$grant"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "debug-without-grant-no-pii-403",
+      "pins": "With DEBUG=true, a call holding the alternative but not the grant logs no claim value (#26, #30, #34).",
+      "server": {"env": {"DEBUG": "true"}},
+      "token": {"claims": {"entitlements": ["foo", "bar"]}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 403}
+    },
+    {
+      "id": "debug-expired-no-pii-401",
+      "pins": "With DEBUG=true, a refused (expired) token is not logged, nor its claims (#26, #30).",
+      "server": {"env": {"DEBUG": "true"}},
+      "token": {"claims": {"entitlements": ["foo", "bar", "$grant"], "exp": "-1h"}},
+      "request": {"method": "PUT", "path": "/v1/users/u1"},
+      "expect": {"status": 401}
+    },
+    {
+      "id": "debug-bad-signature-no-pii-401",
+      "pins": "With DEBUG=true, a token that fails verification is not logged, nor its claims (#26, #30).",
+      "server": {"env": {"DEBUG": "true"}},
+      "token": {"key": "other", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
       "request": {"method": "PUT", "path": "/v1/users/u1"},
       "expect": {"status": 401}
     },
@@ -335,7 +375,7 @@
     },
     {
       "id": "jwks-refresh-to-empty-keeps-keys",
-      "pins": "After a good load, a refresh (forced by an unknown kid) returning an empty JWKS keeps the keys: valid tokens are still admitted (#23, #28).",
+      "pins": "After a good load, a refresh (forced by an unknown kid, which must fetch the JWKS) returning an empty JWKS keeps the keys: valid tokens are still admitted (#23, #28).",
       "steps": [
         {
           "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
@@ -346,7 +386,8 @@
         {
           "token": {"kid": "unknown", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
           "request": {"method": "PUT", "path": "/v1/users/u1"},
-          "expect": {"status": 401}
+          "expect": {"status": 401},
+          "jwksFetchesAtLeast": 1
         },
         {
           "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
@@ -357,7 +398,7 @@
     },
     {
       "id": "jwks-refresh-to-no-keys-keeps-keys",
-      "pins": "After a good load, a refresh returning a JWKS without a keys member keeps the keys (#23, #28).",
+      "pins": "After a good load, a refresh (forced by an unknown kid, which must fetch the JWKS) returning a JWKS without a keys member keeps the keys (#23, #28).",
       "steps": [
         {
           "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
@@ -368,7 +409,8 @@
         {
           "token": {"kid": "unknown", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
           "request": {"method": "PUT", "path": "/v1/users/u1"},
-          "expect": {"status": 401}
+          "expect": {"status": 401},
+          "jwksFetchesAtLeast": 1
         },
         {
           "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
@@ -379,7 +421,7 @@
     },
     {
       "id": "jwks-refresh-to-oct-only-keeps-keys",
-      "pins": "After a good load, a refresh whose every key is dropped keeps the keys (#23, #28).",
+      "pins": "After a good load, a refresh (forced by an unknown kid, which must fetch the JWKS) whose every key is dropped keeps the keys (#23, #28).",
       "steps": [
         {
           "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
@@ -390,7 +432,8 @@
         {
           "token": {"kid": "unknown", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
           "request": {"method": "PUT", "path": "/v1/users/u1"},
-          "expect": {"status": 401}
+          "expect": {"status": 401},
+          "jwksFetchesAtLeast": 1
         },
         {
           "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
@@ -412,7 +455,8 @@
         {
           "token": {"key": "rotated", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
           "request": {"method": "PUT", "path": "/v1/users/u1"},
-          "expect": {"status": 200}
+          "expect": {"status": 200},
+          "jwksFetchesAtLeast": 1
         },
         {
           "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},
@@ -441,7 +485,8 @@
         {
           "token": {"key": "rotated", "claims": {"entitlements": ["foo", "bar", "$grant"]}},
           "request": {"method": "PUT", "path": "/v1/users/u1"},
-          "expect": {"status": 200}
+          "expect": {"status": 200},
+          "jwksFetchesAtLeast": 1
         },
         {
           "token": {"claims": {"entitlements": ["foo", "bar", "$grant"]}},

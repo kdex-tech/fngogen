@@ -96,7 +96,7 @@ func (d *goDriver) Generate(t *testing.T, specPath string) string {
 
 func (d *goDriver) Start(t *testing.T, dir string, env []string) (*Server, error) {
 	t.Helper()
-	return startProcess(t, exec.Command(filepath.Join(dir, "function-server")), env)
+	return startProcess(t, func() *exec.Cmd { return exec.Command(filepath.Join(dir, "function-server")) }, env)
 }
 
 // writeGoStub replaces the author's files of a generated Go function --
