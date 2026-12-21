@@ -134,7 +134,7 @@ func captureOutput(t *testing.T, fn func()) string {
 // assertAdmitted sends req and checks security's verdict. Admitted means the
 // request reached the generated stub, which answers 500 (not implemented);
 // refused is a 401 (no valid token) or a 403 (a valid token that is not
-// permitted; TestGenerate_BearerForbiddenIs403 tells the two apart). Anything
+// permitted; the conformance suite tells the two apart). Anything
 // else -- a 404 from a routing miss, a 400 -- is neither, so it must not count
 // as a pass for either side.
 func assertAdmitted(t *testing.T, req *http.Request, admitted bool, format string, args ...any) {
