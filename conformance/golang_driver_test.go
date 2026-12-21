@@ -33,6 +33,15 @@ func (d *goDriver) Language() string { return "go" }
 func (d *goDriver) tools(t *testing.T) {
 	t.Helper()
 	d.once.Do(func() {
+		// The test binary imports internal/ and templates/, but not cmd/
+		// or the ogen pin: reading them lets go test's cache see a change
+		// to the generator it builds below.
+		inputs, _ := filepath.Glob(filepath.Join(repoRoot, "cmd", "*.go"))
+		for _, f := range append(inputs, filepath.Join(repoRoot, "go.mod"), filepath.Join(repoRoot, "go.sum")) {
+			if _, d.err = os.ReadFile(f); d.err != nil {
+				return
+			}
+		}
 		d.toolsDir, d.err = os.MkdirTemp("", "fngogen-conformance-")
 		if d.err != nil {
 			return
