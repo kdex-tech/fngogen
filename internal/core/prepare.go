@@ -5,74 +5,34 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"mime"
 	"os"
-	"strings"
 )
 
-// rawResponseExtension is ogen's per-media-type escape hatch: the operation's
-// handler moves to the generated RawHandler interface and receives the
-// http.ResponseWriter, so it can write and flush the stream itself. ogen's
-// security handler still runs first.
-const rawResponseExtension = "x-ogen-raw-response"
+// PrepareStep is a backend's own preparation of a decoded spec, run by
+// PrepareSpec after the security rewrite. It edits doc in place and reports
+// whether it changed anything.
+type PrepareStep func(doc map[string]any) bool
 
-const eventStreamMediaType = "text/event-stream"
-
-// PrepareSpec first marks every text/event-stream response media type with
-// x-ogen-raw-response: true, so a spec that declares server-sent events
-// generates a handler that can actually stream, then rewrites security to
-// what the function checks, under the one bearer scheme (see
-// bearerOnlySecurity), refusing the declarations admission refuses. An
-// explicit x-ogen-raw-response on the media type is left as the author set
-// it. When nothing needed marking or rewriting, the input is returned
-// unchanged (byte-for-byte), so the step is invisible to every function that
-// neither streams nor declares a non-bearer scheme.
-//
-// WORKAROUND for ogen, which runs at @latest (v1.24.0 as of 2026-10-01):
-//   - a typed text/event-stream response fails server generation with
-//     `Feature "sse server response encoding" is not implemented yet`
-//     (ogen-go/ogen#1742, open, no release fixes it);
-//   - an untyped one (type: string / format: binary / no schema) generates an
-//     io.Reader response that ogen io.Copy's without flushing, so events
-//     arrive only when the stream ends.
-//
-// Delete this step once ogen ships typed SSE server encoding (#1742) whose
-// encoder flushes per event. See kdex-tech/fngogen#9.
-func PrepareSpec(spec []byte) ([]byte, bool, error) {
+// PrepareSpec rewrites security to what the function checks, under the one
+// bearer scheme (see bearerOnlySecurity), refusing the declarations admission
+// refuses, then runs each backend step on the result, in order (for Go:
+// golang.MarkEventStreams). A refusal fails the whole preparation. When
+// nothing was rewritten or changed by a step, the input is returned unchanged
+// (byte-for-byte), so the step is invisible to every function that needs
+// none of it; otherwise the spec is re-encoded once.
+func PrepareSpec(spec []byte, steps ...PrepareStep) ([]byte, bool, error) {
 	doc, err := DecodeSpec(spec)
 	if err != nil {
 		return nil, false, err
 	}
 
-	changed := false
-	if paths, ok := doc["paths"].(map[string]any); ok {
-		for _, item := range paths {
-			pathItem, ok := item.(map[string]any)
-			if !ok {
-				continue
-			}
-			for _, op := range pathItem {
-				operation, ok := op.(map[string]any)
-				if !ok {
-					continue
-				}
-				if responses, ok := operation["responses"].(map[string]any); ok {
-					changed = markResponses(responses) || changed
-				}
-			}
-		}
-	}
-	if components, ok := doc["components"].(map[string]any); ok {
-		if responses, ok := components["responses"].(map[string]any); ok {
-			changed = markResponses(responses) || changed
-		}
-	}
-
-	secChanged, err := bearerOnlySecurity(doc)
+	changed, err := bearerOnlySecurity(doc)
 	if err != nil {
 		return nil, false, err
 	}
-	changed = secChanged || changed
+	for _, step := range steps {
+		changed = step(doc) || changed
+	}
 
 	if !changed {
 		return spec, false, nil
@@ -116,51 +76,15 @@ func DecodeSpec(spec []byte) (map[string]any, error) {
 	return doc, nil
 }
 
-// markResponses marks the event-stream media types of every response in a
-// responses map (an operation's, or components.responses). A $ref'd response
-// has no content of its own and is marked where it is declared.
-func markResponses(responses map[string]any) bool {
-	changed := false
-	for _, r := range responses {
-		response, ok := r.(map[string]any)
-		if !ok {
-			continue
-		}
-		content, ok := response["content"].(map[string]any)
-		if !ok {
-			continue
-		}
-		for mediaType, m := range content {
-			media, ok := m.(map[string]any)
-			if !ok || !isEventStream(mediaType) {
-				continue
-			}
-			if _, set := media[rawResponseExtension]; set {
-				continue
-			}
-			media[rawResponseExtension] = true
-			changed = true
-		}
-	}
-	return changed
-}
-
-func isEventStream(mediaType string) bool {
-	parsed, _, err := mime.ParseMediaType(mediaType)
-	if err != nil {
-		return strings.EqualFold(strings.TrimSpace(mediaType), eventStreamMediaType)
-	}
-	return parsed == eventStreamMediaType
-}
-
-// PrepareSpecFile applies PrepareSpec to the spec at path (`--prepare`),
-// rewriting the file only when something was marked.
-func PrepareSpecFile(path string) error {
+// PrepareSpecFile applies PrepareSpec, with the backend's steps, to the spec
+// at path (`--prepare`), rewriting the file only when something changed. A
+// refusal leaves the file as it was.
+func PrepareSpecFile(path string, steps ...PrepareStep) error {
 	spec, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	out, changed, err := PrepareSpec(spec)
+	out, changed, err := PrepareSpec(spec, steps...)
 	if err != nil || !changed {
 		return err
 	}

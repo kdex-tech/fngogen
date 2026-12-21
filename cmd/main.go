@@ -18,7 +18,8 @@ func main() {
 }
 
 // run is the fngogen command. With --prepare it rewrites the spec for ogen
-// (core.PrepareSpecFile) and exits. Otherwise it reads ogen's generated
+// (core.PrepareSpecFile with the Go backend's golang.MarkEventStreams step)
+// and exits. Otherwise it reads ogen's generated
 // server (golang.ReadServer), builds the language-neutral function model
 // from the spec (core.Build), and renders it as Go (golang.Render).
 func run(args []string) error {
@@ -26,7 +27,7 @@ func run(args []string) error {
 	flags.SetOutput(io.Discard)
 	targetPtr := flags.String("target", "cmd", "the target directory to generate the code")
 	specPtr := flags.String("spec", "api/openapi.json", "the path to the openapi spec")
-	preparePtr := flags.Bool("prepare", false, "rewrite the spec for ogen before generation, then exit (see prepareSpec)")
+	preparePtr := flags.Bool("prepare", false, "rewrite the spec for ogen before generation, then exit (see core.PrepareSpecFile)")
 	apiImportPtr := flags.String("api-import", golang.DefaultAPIImport, "import path of the ogen-generated api package, for a head inside an existing module")
 	ogenVersionPtr := flags.Bool("ogen-version", false, "print the ogen version fngogen generates with, then exit")
 
@@ -42,7 +43,7 @@ func run(args []string) error {
 	}
 
 	if *preparePtr {
-		return core.PrepareSpecFile(*specPtr)
+		return core.PrepareSpecFile(*specPtr, golang.MarkEventStreams)
 	}
 
 	server, err := golang.ReadServer("api/oas_server_gen.go")

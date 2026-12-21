@@ -3,10 +3,14 @@ package golang
 import (
 	"go/ast"
 	"go/token"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/kdex-tech/fngogen/internal/core"
 )
 
 // The unit tests of the Go backend's helpers. The backend's output, driven
@@ -113,6 +117,31 @@ func Test_newErrorType(t *testing.T) {
 		_, err = newErrorType([]MethodData{{Name: "NewError", Returns: returns}})
 		assert.ErrorContains(t, err, "NewError returns "+returns, returns)
 	}
+}
+
+// TestRender_HandBuiltFunctionIsSecuredByItsRequirements: whether a Function
+// is secured follows from its requirement table, so even a Function built
+// without core.Build cannot render a route table it does not enforce.
+func TestRender_HandBuiltFunctionIsSecuredByItsRequirements(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "cmd")
+	fn := &core.Function{Requirements: map[string][][]string{"GET /x": {{"x:read"}}}}
+	require.NoError(t, Render(&Server{}, fn, Options{Target: target, APIImport: DefaultAPIImport}))
+	out, err := os.ReadFile(filepath.Join(target, "main.go"))
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "NewSecurity()")
+
+	target = filepath.Join(t.TempDir(), "cmd")
+	require.NoError(t, Render(&Server{}, &core.Function{}, Options{Target: target, APIImport: DefaultAPIImport}))
+	out, err = os.ReadFile(filepath.Join(target, "main.go"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(out), "NewSecurity()")
+}
+
+// TestRender_RefusesNilFunction: Render writes nothing for a nil Function.
+func TestRender_RefusesNilFunction(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "cmd")
+	assert.Error(t, Render(&Server{}, nil, Options{Target: target, APIImport: DefaultAPIImport}))
+	assert.NoDirExists(t, target)
 }
 
 // TestTemplateSources: every template the backend renders is in the

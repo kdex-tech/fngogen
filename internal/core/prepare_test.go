@@ -1,7 +1,6 @@
 package core
 
 import (
-	"encoding/json"
 	"os"
 	"testing"
 
@@ -9,90 +8,50 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// sseSpec is a minimal spec with one SSE operation whose text/event-stream
-// media type is the given JSON object.
-func sseSpec(media string) []byte {
-	return []byte(`{"openapi":"3.0.3","info":{"title":"t","version":"1"},
+// The core's PrepareSpec is language-neutral: it rewrites security and runs
+// the steps a backend hands it. The Go backend's step (ogen's SSE marking) is
+// tested in internal/backend/golang.
+
+// TestPrepareSpec_LeavesEventStreamsToTheBackend: without a backend step, a
+// spec that declares server-sent events (and needs no security rewrite) is
+// returned byte-for-byte: the core injects no ogen extension.
+func TestPrepareSpec_LeavesEventStreamsToTheBackend(t *testing.T) {
+	spec := []byte(`{"openapi":"3.0.3","info":{"title":"t","version":"1"},
 	"paths":{"/v1/events":{"get":{"operationId":"streamEvents",
-	"responses":{"200":{"description":"ok","content":{"text/event-stream":` + media + `}}}}}}}`)
-}
-
-// rawResponseAt decodes spec and returns the x-ogen-raw-response value at the
-// given media type of GET /v1/events' 200 response (nil when absent).
-func rawResponseAt(t *testing.T, spec []byte, mediaType string) any {
-	t.Helper()
-	var doc map[string]any
-	require.NoError(t, json.Unmarshal(spec, &doc))
-	media := doc["paths"].(map[string]any)["/v1/events"].(map[string]any)["get"].(map[string]any)["responses"].(map[string]any)["200"].(map[string]any)["content"].(map[string]any)[mediaType].(map[string]any)
-	return media[rawResponseExtension]
-}
-
-func TestPrepareSpec_MarksTypedSSEResponseRaw(t *testing.T) {
-	out, changed, err := PrepareSpec(sseSpec(`{"schema":{"type":"object","properties":{"message":{"type":"string"}}}}`))
-	require.NoError(t, err)
-	assert.True(t, changed)
-	assert.Equal(t, true, rawResponseAt(t, out, "text/event-stream"))
-}
-
-// The untyped (io.Reader) route generates, but ogen's encoder io.Copy's
-// without flushing, so events reach the client only when the stream ends.
-// It is marked raw too. See kdex-tech/fngogen#9.
-func TestPrepareSpec_MarksUntypedSSEResponseRaw(t *testing.T) {
-	out, changed, err := PrepareSpec(sseSpec(`{"schema":{"type":"string"}}`))
-	require.NoError(t, err)
-	assert.True(t, changed)
-	assert.Equal(t, true, rawResponseAt(t, out, "text/event-stream"))
-}
-
-func TestPrepareSpec_MatchesMediaTypeWithParameters(t *testing.T) {
-	spec := []byte(`{"openapi":"3.0.3","info":{"title":"t","version":"1"},
-	"paths":{"/v1/events":{"get":{"responses":{"200":{"description":"ok",
-	"content":{"Text/Event-Stream; charset=utf-8":{"schema":{"type":"string"}}}}}}}}}`)
-	out, changed, err := PrepareSpec(spec)
-	require.NoError(t, err)
-	assert.True(t, changed)
-	assert.Equal(t, true, rawResponseAt(t, out, "Text/Event-Stream; charset=utf-8"))
-}
-
-// An author who set the extension explicitly -- either way -- keeps it.
-func TestPrepareSpec_KeepsExplicitRawResponse(t *testing.T) {
-	spec := sseSpec(`{"schema":{"type":"string"},"x-ogen-raw-response":false}`)
+	"responses":{"200":{"description":"ok","content":{"text/event-stream":{"schema":{"type":"string"}}}}}}}}}`)
 	out, changed, err := PrepareSpec(spec)
 	require.NoError(t, err)
 	assert.False(t, changed)
 	assert.Equal(t, spec, out)
 }
 
-// A response declared once under components.responses and $ref'd from the
-// operation is marked where it is declared.
-func TestPrepareSpec_MarksComponentResponses(t *testing.T) {
-	spec := []byte(`{"openapi":"3.0.3","info":{"title":"t","version":"1"},
-	"paths":{"/v1/events":{"get":{"responses":{"200":{"$ref":"#/components/responses/Events"}}}}},
-	"components":{"responses":{"Events":{"description":"ok","content":{"text/event-stream":{"schema":{"type":"string"}}}}}}}`)
-	out, changed, err := PrepareSpec(spec)
+// TestPrepareSpec_RunsStepsAfterSecurity: a backend step sees the rewritten
+// security, and its change alone re-encodes the spec.
+func TestPrepareSpec_RunsStepsAfterSecurity(t *testing.T) {
+	var sawBearer bool
+	step := func(doc map[string]any) bool {
+		components, _ := doc["components"].(map[string]any)
+		schemes, _ := components["securitySchemes"].(map[string]any)
+		_, sawBearer = schemes["bearer"]
+		doc["x-step"] = true
+		return true
+	}
+	out, changed, err := PrepareSpec([]byte(`{"paths":{"/x":{"get":{"security":[{"oauth2":["a"]}]}}}}`), step)
 	require.NoError(t, err)
 	assert.True(t, changed)
+	assert.True(t, sawBearer, "the step must run after the security rewrite")
+	assert.Contains(t, string(out), `"x-step":true`)
 
-	var doc map[string]any
-	require.NoError(t, json.Unmarshal(out, &doc))
-	media := doc["components"].(map[string]any)["responses"].(map[string]any)["Events"].(map[string]any)["content"].(map[string]any)["text/event-stream"].(map[string]any)
-	assert.Equal(t, true, media[rawResponseExtension])
-}
-
-// Only responses are marked: the extension means nothing on a request body.
-func TestPrepareSpec_LeavesRequestBodiesAlone(t *testing.T) {
-	spec := []byte(`{"openapi":"3.0.3","info":{"title":"t","version":"1"},
-	"paths":{"/v1/events":{"post":{"requestBody":{"content":{"text/event-stream":{"schema":{"type":"string"}}}},
-	"responses":{"204":{"description":"ok"}}}}}}`)
-	out, changed, err := PrepareSpec(spec)
+	spec := []byte(`{"paths":{"/x":{"get":{}}}}`)
+	out, changed, err = PrepareSpec(spec, func(map[string]any) bool { return false })
 	require.NoError(t, err)
 	assert.False(t, changed)
 	assert.Equal(t, spec, out)
 }
 
-// A spec with no SSE response is returned byte-for-byte, so the prepare step
-// is invisible to every function that does not stream.
-func TestPrepareSpec_NoSSEIsUnchanged(t *testing.T) {
+// A spec that needs no rewrite is returned byte-for-byte, so the prepare
+// step is invisible to every function that declares only the bearer scheme.
+func TestPrepareSpec_NoRewriteIsUnchanged(t *testing.T) {
 	spec, err := os.ReadFile("../../test-fixtures/openapi-spec.json")
 	require.NoError(t, err)
 	out, changed, err := PrepareSpec(spec)

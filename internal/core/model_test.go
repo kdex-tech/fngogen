@@ -27,8 +27,8 @@ func TestBuild(t *testing.T) {
 			"GET /c":      nil,
 		},
 		PlaceholderRoutes: []string{"GET /a/{id}"},
-		Secured:           true,
 	}, fn)
+	assert.True(t, fn.Secured())
 	assert.Len(t, warnings, 1)
 	assert.Contains(t, warnings[0], "GET /c: invalid x-entitlement-binding")
 }
@@ -39,7 +39,7 @@ func TestBuild_Unsecured(t *testing.T) {
 	fn, warnings, err := Build(mustDoc(t, `{"paths":{"/x":{"get":{},"put":{"security":[{}]}}}}`))
 	require.NoError(t, err)
 	assert.Empty(t, warnings)
-	assert.False(t, fn.Secured)
+	assert.False(t, fn.Secured())
 	assert.Empty(t, fn.Requirements)
 	assert.Equal(t, []string{}, fn.PlaceholderRoutes)
 }

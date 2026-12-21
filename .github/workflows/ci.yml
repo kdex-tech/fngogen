@@ -50,6 +50,12 @@ jobs:
         go mod tidy
         make test
 
+    # Builds the image on every push and PR, without logging in or pushing,
+    # so a Dockerfile that misses a source tree fails here rather than at the
+    # tagged publish below (same Dockerfile, host platform only).
+    - name: Build Docker Image
+      run: make docker-build
+
     - name: Publish Docker Image
       if: ${{ env.PUBLISH == 'true' }}
       uses: ./.github/actions/publish-docker-image

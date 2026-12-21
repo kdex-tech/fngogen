@@ -9,6 +9,7 @@ package golang
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/format"
@@ -16,6 +17,7 @@ import (
 	"go/printer"
 	"go/token"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,12 +83,12 @@ type TemplateData struct {
 	PlaceholderRoutes []string
 	// Raw is true when ogen generated a RawHandler: operations whose
 	// response is marked x-ogen-raw-response (every text/event-stream
-	// response, see core.PrepareSpec) are served by it with the
+	// response, see MarkEventStreams) are served by it with the
 	// http.ResponseWriter. See kdex-tech/fngogen#9.
 	Raw        bool
 	RawMethods []MethodData
 	// Security is true when some operation declares a non-empty security
-	// alternative (core.Function.Secured): exactly when ogen's NewServer
+	// alternative (core.Function.Secured()): exactly when ogen's NewServer
 	// takes a SecurityHandler. The presence of components.securitySchemes
 	// is not the test, because a prepared spec whose operations declare
 	// only {} keeps the schemes it had.
@@ -162,8 +164,12 @@ type Options struct {
 // custom_server.go when absent, and custom_raw.go when absent and ogen
 // generated a RawHandler. A secured function whose hand-written files call
 // WithErrorHandler, or whose ogen NewError cannot answer security errors, is
-// an error (see refuseAuthorErrorHandler and newErrorType).
+// an error (see refuseAuthorErrorHandler and newErrorType). fn must come
+// from core.Build; a nil fn is an error and nothing is written.
 func Render(srv *Server, fn *core.Function, opts Options) error {
+	if fn == nil {
+		return errors.New("no function model to render")
+	}
 	templateData := TemplateData{
 		APIImport:             opts.APIImport,
 		EntitlementBindings:   fn.Bindings,
@@ -172,7 +178,7 @@ func Render(srv *Server, fn *core.Function, opts Options) error {
 		PlaceholderRoutes:     fn.PlaceholderRoutes,
 		Raw:                   len(srv.RawMethods) > 0,
 		RawMethods:            srv.RawMethods,
-		Security:              fn.Secured,
+		Security:              fn.Secured(),
 		StubImports:           srv.StubImports,
 	}
 
@@ -377,17 +383,17 @@ func generateSourceFile(templateString string, templateData TemplateData, output
 
 	formattedOut, err := format.Source(implBuf.Bytes())
 	if err != nil {
-		_ = os.WriteFile(outputDir+"/debug-"+outputFileName, implBuf.Bytes(), 0644)
+		_ = os.WriteFile(filepath.Join(outputDir, "debug-"+outputFileName), implBuf.Bytes(), 0644)
 		return err
 	}
 
 	if !overwrite {
-		if _, err := os.Stat(outputDir + "/" + outputFileName); err == nil {
+		if _, err := os.Stat(filepath.Join(outputDir, outputFileName)); err == nil {
 			return nil
 		}
 	}
 
-	return os.WriteFile(outputDir+"/"+outputFileName, formattedOut, 0644)
+	return os.WriteFile(filepath.Join(outputDir, outputFileName), formattedOut, 0644)
 }
 
 func prefixType(expr ast.Expr, prefix string) ast.Expr {
